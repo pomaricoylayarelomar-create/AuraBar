@@ -1,4 +1,5 @@
 #include "App.h"
+#include "resource.h"
 #include <dwmapi.h>
 #include <algorithm>
 #include <cmath>
@@ -19,9 +20,12 @@ bool AuraBarApp::Initialize(HINSTANCE hInst) {
     m_hInst = hInst;
     m_cfg = AppConfig::Load();
 
+    HICON appIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON));
     WNDCLASSEXW wc{ sizeof(wc) };
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
+    wc.hIcon = appIcon;
+    wc.hIconSm = appIcon;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = L"AuraBarOverlayClass";
     RegisterClassExW(&wc);
@@ -86,7 +90,8 @@ void AuraBarApp::PositionWindowOnMonitor() {
 }
 
 void AuraBarApp::SetupTrayIcon() {
-    m_trayIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    m_trayIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON));
+    if (!m_trayIcon) m_trayIcon = LoadIconW(nullptr, IDI_APPLICATION);
     m_nid.cbSize = sizeof(m_nid);
     m_nid.hWnd = m_hwnd;
     m_nid.uID = 1;

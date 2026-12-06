@@ -1,5 +1,6 @@
 #include "SettingsWindow.h"
 #include "SystemMonitor.h"
+#include "resource.h"
 #include <commctrl.h>
 #include <cmath>
 #include <algorithm>
@@ -22,9 +23,17 @@ void SettingsWindow::Show(HINSTANCE hInst, const AppConfig& currentCfg, std::fun
         return;
     }
 
+    HICON appIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON));
+    HICON appIconSmall = reinterpret_cast<HICON>(LoadImageW(
+        hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+        LR_DEFAULTCOLOR | LR_SHARED));
+
     WNDCLASSEXW wc{ sizeof(wc) };
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
+    wc.hIcon = appIcon;
+    wc.hIconSm = appIconSmall ? appIconSmall : appIcon;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
     wc.lpszClassName = L"AuraBarSettingsClass";
@@ -38,6 +47,12 @@ void SettingsWindow::Show(HINSTANCE hInst, const AppConfig& currentCfg, std::fun
         CW_USEDEFAULT, CW_USEDEFAULT, 540, 500,
         nullptr, nullptr, hInst, this);
     if (!m_hwnd) return;
+
+    if (appIcon) SendMessageW(m_hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIcon));
+    if (appIconSmall || appIcon) {
+        SendMessageW(m_hwnd, WM_SETICON, ICON_SMALL,
+                     reinterpret_cast<LPARAM>(appIconSmall ? appIconSmall : appIcon));
+    }
 
     CenterAndSizeWindow(m_hwnd, false);
     ShowWindow(m_hwnd, SW_SHOW);

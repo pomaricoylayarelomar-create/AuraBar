@@ -13,6 +13,7 @@ add_executable(AuraBar WIN32
     src/Renderer.cpp
     src/SettingsWindow.cpp
     src/App.cpp
+    src/resource.rc
 )
 
 target_compile_definitions(AuraBar PRIVATE
