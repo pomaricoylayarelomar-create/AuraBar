@@ -31,11 +31,13 @@ bool AuraBarApp::Initialize(HINSTANCE hInst) {
     RegisterClassExW(&wc);
 
     // WS_EX_NOREDIRECTIONBITMAP: Máximo rendimiento con DirectComposition (alfa real por píxel)
+    // WS_EX_LAYERED | WS_EX_TRANSPARENT: Click-through real entre procesos en Win32
     // WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE: Nunca roba foco ni sale en Alt+Tab
-    DWORD exStyle = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+    DWORD exStyle = WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
     m_hwnd = CreateWindowExW(exStyle, wc.lpszClassName, L"AuraBar", WS_POPUP,
                              0, 0, 460, 165, nullptr, nullptr, hInst, this);
     if (!m_hwnd) return false;
+    SetLayeredWindowAttributes(m_hwnd, 0, 255, LWA_ALPHA);
 
     PositionWindowOnMonitor();
     UINT pxW = static_cast<UINT>(WIN_DIP_W * m_dpi / 96.0f);
@@ -85,7 +87,7 @@ void AuraBarApp::PositionWindowOnMonitor() {
     int x = m_monitor.bounds.left + (monW - pxW) / 2;
     int y = m_monitor.bounds.top;
 
-    SetWindowPos(m_hwnd, HWND_TOPMOST, x, y, pxW, pxH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(m_hwnd, HWND_TOPMOST, x, y, pxW, pxH, SWP_NOACTIVATE);
     m_renderer.Resize(static_cast<UINT>(pxW), static_cast<UINT>(pxH), m_dpi);
 }
 
@@ -140,12 +142,17 @@ void AuraBarApp::UpdateClickThrough(POINT cursorScreen) {
     float dipY = (cursorScreen.y - wr.top) * 96.0f / m_dpi;
 
     bool ctrlHeld = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-    bool visible = m_spOpacity.value > 0.15f;
-    bool overPill = visible && PointInRect(dipX, dipY, m_renderer.GetHitTargets().pillBounds);
+    bool leftBtnDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    bool rightBtnDown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    // Evitar interceptar el cursor si el usuario ya está arrastrando otra ventana
+    bool externalDrag = (leftBtnDown || rightBtnDown) && m_isClickThrough;
+
+    bool visible = IsWindowVisible(m_hwnd) && (m_spOpacity.value > 0.15f);
+    bool overPill = visible && !externalDrag && PointInRect(dipX, dipY, m_renderer.GetHitTargets().pillBounds);
 
     m_isHoveringPill = overPill && !ctrlHeld;
 
-    // Click-Through dinámico: fuera de la píldora o manteniendo Ctrl, los clics pasan a navegador/IDE
+    // Click-Through dinámico: fuera de la píldora, con Ctrl o arrastrando ventanas, los clics pasan directo
     bool wantTransparent = !overPill || ctrlHeld;
     if (wantTransparent != m_isClickThrough) {
         m_isClickThrough = wantTransparent;
@@ -153,6 +160,9 @@ void AuraBarApp::UpdateClickThrough(POINT cursorScreen) {
         if (wantTransparent) ex |= WS_EX_TRANSPARENT;
         else ex &= ~WS_EX_TRANSPARENT;
         SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, ex);
+        // Notificar a DWM de inmediato para actualizar el área click-through
+        SetWindowPos(m_hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
 }
 
@@ -184,10 +194,13 @@ void AuraBarApp::UpdateLogic(float dt) {
     GetCursorPos(&pt);
     UpdateClickThrough(pt);
 
+    bool leftBtnDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
     int monW = m_monitor.bounds.right - m_monitor.bounds.left;
     int centerStart = m_monitor.bounds.left + static_cast<int>(monW * 0.40f);
     int centerEnd   = m_monitor.bounds.left + static_cast<int>(monW * 0.60f);
-    bool atTopCenter = (pt.y <= m_monitor.bounds.top + 2 && pt.y >= m_monitor.bounds.top - 2 &&
+    // No desplegar por borde superior si el usuario está arrastrando una ventana con el ratón
+    bool atTopCenter = !leftBtnDown &&
+                       (pt.y <= m_monitor.bounds.top + 2 && pt.y >= m_monitor.bounds.top - 2 &&
                         pt.x >= centerStart && pt.x <= centerEnd);
 
     if (atTopCenter) {
@@ -213,7 +226,8 @@ void AuraBarApp::UpdateLogic(float dt) {
     bool hideForFullscreen = m_sysStatus.isFullscreenApp;
     bool hideForMax = m_cfg.autoHideMaximized && m_sysStatus.isForegroundMaximized &&
                       !m_edgeTriggered && !m_isHoveringPill && !volHudActive && !powerHudActive;
-    bool hideForIdle = m_cfg.hideWhenIdle && !media.hasSession && !m_pomodoro.IsActiveOrStarted() &&
+    // Ocultar también cuando la reproducción está pausada (!media.isPlaying)
+    bool hideForIdle = m_cfg.hideWhenIdle && !media.isPlaying && !m_pomodoro.IsActiveOrStarted() &&
                        !m_edgeTriggered && !m_isHoveringPill && !volHudActive && !powerHudActive;
     bool shouldHide = m_manualHidden || hideForFullscreen || hideForMax || hideForIdle;
     bool shouldExpand = !shouldHide && (m_isHoveringPill || m_edgeTriggered);
@@ -267,6 +281,12 @@ void AuraBarApp::UpdateLogic(float dt) {
 
     if (m_spPowerHud.value <= 0.01f && !powerHudActive) {
         m_displayPowerMode = PowerHudMode::None;
+    }
+
+    bool wantWindowVisible = !(shouldHide && m_spOpacity.value <= 0.01f);
+    bool isWindowVisible = IsWindowVisible(m_hwnd) != FALSE;
+    if (wantWindowVisible != isWindowVisible) {
+        ShowWindow(m_hwnd, wantWindowVisible ? SW_SHOWNOACTIVATE : SW_HIDE);
     }
 
     // Marquee suave para títulos largos en modo compacto
@@ -461,6 +481,26 @@ LRESULT CALLBACK AuraBarApp::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             self->m_animating = true;
         }
         return 0;
+
+    case WM_NCHITTEST: {
+        int screenX = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+        int screenY = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+        RECT wr{};
+        GetWindowRect(hwnd, &wr);
+        float dipX = (screenX - wr.left) * 96.0f / self->m_dpi;
+        float dipY = (screenY - wr.top) * 96.0f / self->m_dpi;
+
+        bool ctrlHeld = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+        bool leftDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        bool visible = self->m_spOpacity.value > 0.15f;
+
+        // Dejar pasar clics fuera de la píldora, al mantener Ctrl o al arrastrar otra ventana
+        if (!visible || ctrlHeld || (leftDown && self->m_isClickThrough) ||
+            !PointInRect(dipX, dipY, self->m_renderer.GetHitTargets().pillBounds)) {
+            return HTTRANSPARENT;
+        }
+        return HTCLIENT;
+    }
 
     case WM_LBUTTONUP: {
         float dipX = static_cast<short>(LOWORD(lParam)) * 96.0f / self->m_dpi;

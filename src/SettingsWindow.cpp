@@ -8,6 +8,42 @@
 static constexpr int ID_BTN_SAVE = 1001;
 static constexpr int ID_BTN_CANCEL = 1002;
 
+static UINT ResolveEffectiveDpi(HWND hwnd) {
+    HMONITOR hMon = nullptr;
+    if (hwnd && IsWindow(hwnd)) {
+        hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    } else {
+        POINT pt{};
+        GetCursorPos(&pt);
+        hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    }
+
+    // Consultar el DPI efectivo real del monitor vía shcore.dll
+    using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    static GetDpiForMonitorFn pGetDpiForMonitor = []() -> GetDpiForMonitorFn {
+        HMODULE hShcore = GetModuleHandleW(L"shcore.dll");
+        if (!hShcore) hShcore = LoadLibraryW(L"shcore.dll");
+        return hShcore
+            ? reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(hShcore, "GetDpiForMonitor"))
+            : nullptr;
+    }();
+
+    if (pGetDpiForMonitor && hMon) {
+        UINT dpiX = 96, dpiY = 96;
+        if (SUCCEEDED(pGetDpiForMonitor(hMon, 0 /* MDT_EFFECTIVE_DPI */, &dpiX, &dpiY)) && dpiX > 0) {
+            return dpiX;
+        }
+    }
+    if (hwnd && IsWindow(hwnd)) {
+        UINT winDpi = GetDpiForWindow(hwnd);
+        if (winDpi > 0) return winDpi;
+    }
+    HDC hdc = GetDC(nullptr);
+    int sysDpi = hdc ? GetDeviceCaps(hdc, LOGPIXELSX) : 96;
+    if (hdc) ReleaseDC(nullptr, hdc);
+    return (sysDpi > 0) ? static_cast<UINT>(sysDpi) : 96u;
+}
+
 int SettingsWindow::Scaled(int dip) const {
     return static_cast<int>(std::lround(static_cast<float>(dip) * m_scale));
 }
@@ -19,9 +55,15 @@ void SettingsWindow::Show(HINSTANCE hInst, const AppConfig& currentCfg, std::fun
 
     if (m_hwnd && IsWindow(m_hwnd)) {
         if (IsIconic(m_hwnd)) ShowWindow(m_hwnd, SW_RESTORE);
+        CenterAndSizeWindow(m_hwnd, true);
+        RecreateFonts();
+        LayoutControls(m_hwnd);
         SetForegroundWindow(m_hwnd);
         return;
     }
+
+    UINT dpi = ResolveEffectiveDpi(nullptr);
+    m_scale = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
 
     HICON appIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON));
     HICON appIconSmall = reinterpret_cast<HICON>(LoadImageW(
@@ -39,12 +81,30 @@ void SettingsWindow::Show(HINSTANCE hInst, const AppConfig& currentCfg, std::fun
     wc.lpszClassName = L"AuraBarSettingsClass";
     RegisterClassExW(&wc);
 
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    DWORD exStyle = WS_EX_TOPMOST;
+    RECT rc{ 0, 0, Scaled(BASE_CLIENT_W), Scaled(BASE_CLIENT_H) };
+    AdjustWindowRectExForDpi(&rc, style, FALSE, exStyle, dpi);
+
+    int winW = std::max(Scaled(BASE_CLIENT_W), static_cast<int>(rc.right - rc.left));
+    int winH = std::max(Scaled(BASE_CLIENT_H), static_cast<int>(rc.bottom - rc.top));
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{ sizeof(mi) };
+    RECT workArea{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    if (GetMonitorInfoW(hMon, &mi)) workArea = mi.rcWork;
+
+    int x = workArea.left + ((workArea.right - workArea.left) - winW) / 2;
+    int y = workArea.top + ((workArea.bottom - workArea.top) - winH) / 2;
+
     m_hwnd = CreateWindowExW(
-        WS_EX_TOPMOST,
+        exStyle,
         wc.lpszClassName,
         L"Configuración de AuraBar",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        CW_USEDEFAULT, CW_USEDEFAULT, 540, 500,
+        style,
+        x, y, winW, winH,
         nullptr, nullptr, hInst, this);
     if (!m_hwnd) return;
 
@@ -55,6 +115,8 @@ void SettingsWindow::Show(HINSTANCE hInst, const AppConfig& currentCfg, std::fun
     }
 
     CenterAndSizeWindow(m_hwnd, false);
+    RecreateFonts();
+    LayoutControls(m_hwnd);
     ShowWindow(m_hwnd, SW_SHOW);
     UpdateWindow(m_hwnd);
 }
@@ -69,7 +131,7 @@ void SettingsWindow::RecreateFonts() {
     if (m_fontBold) { DeleteObject(m_fontBold); m_fontBold = nullptr; }
     if (m_fontSmall) { DeleteObject(m_fontSmall); m_fontSmall = nullptr; }
 
-    int mainH = -std::max(12, Scaled(15));
+    int mainH = -std::max(12, Scaled(16));
     int smallH = -std::max(10, Scaled(13));
 
     m_font = CreateFontW(mainH, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
@@ -108,9 +170,8 @@ void SettingsWindow::RecreateFonts() {
 }
 
 void SettingsWindow::CenterAndSizeWindow(HWND hwnd, bool preservePosition) {
-    UINT dpi = GetDpiForWindow(hwnd);
-    if (dpi == 0) dpi = 96;
-    m_scale = static_cast<float>(dpi) / 96.0f;
+    UINT dpi = ResolveEffectiveDpi(hwnd);
+    m_scale = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
 
     DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
     DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
@@ -126,7 +187,7 @@ void SettingsWindow::CenterAndSizeWindow(HWND hwnd, bool preservePosition) {
         GetWindowRect(hwnd, &cur);
         SetWindowPos(hwnd, nullptr, cur.left, cur.top, winW, winH, SWP_NOZORDER | SWP_NOACTIVATE);
     } else {
-        HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+        HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         MONITORINFO mi{ sizeof(mi) };
         RECT workArea{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
         if (GetMonitorInfoW(hMon, &mi)) {
@@ -139,9 +200,8 @@ void SettingsWindow::CenterAndSizeWindow(HWND hwnd, bool preservePosition) {
 }
 
 void SettingsWindow::LayoutControls(HWND hwnd) {
-    UINT dpi = GetDpiForWindow(hwnd);
-    if (dpi == 0) dpi = 96;
-    m_scale = static_cast<float>(dpi) / 96.0f;
+    UINT dpi = ResolveEffectiveDpi(hwnd);
+    m_scale = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
 
     auto move = [&](HWND c, int x, int y, int w, int h) {
         if (c) MoveWindow(c, Scaled(x), Scaled(y), Scaled(w), Scaled(h), TRUE);
@@ -179,9 +239,8 @@ void SettingsWindow::LayoutControls(HWND hwnd) {
 }
 
 void SettingsWindow::CreateControls(HWND hwnd) {
-    UINT dpi = GetDpiForWindow(hwnd);
-    if (dpi == 0) dpi = 96;
-    m_scale = static_cast<float>(dpi) / 96.0f;
+    UINT dpi = ResolveEffectiveDpi(hwnd);
+    m_scale = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
 
     HINSTANCE hInst = GetModuleHandleW(nullptr);
 
@@ -325,10 +384,10 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         return 0;
 
     case WM_DPICHANGED: {
-        UINT dpi = GetDpiForWindow(hwnd);
+        UINT dpi = ResolveEffectiveDpi(hwnd);
         if (dpi == 0) dpi = HIWORD(wParam);
         if (dpi == 0) dpi = 96;
-        self->m_scale = static_cast<float>(dpi) / 96.0f;
+        self->m_scale = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
         self->RecreateFonts();
 
         const auto* suggested = reinterpret_cast<const RECT*>(lParam);
