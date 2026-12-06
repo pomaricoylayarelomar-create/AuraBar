@@ -1,0 +1,531 @@
+#include "App.h"
+#include <dwmapi.h>
+#include <algorithm>
+#include <cmath>
+
+enum TrayMenuCmd {
+    ID_TRAY_TOGGLE = 2001,
+    ID_TRAY_STYLE_MAC,
+    ID_TRAY_STYLE_IPHONE,
+    ID_TRAY_SETTINGS,
+    ID_TRAY_EXIT
+};
+
+static bool PointInRect(float x, float y, const D2D1_RECT_F& r) {
+    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+bool AuraBarApp::Initialize(HINSTANCE hInst) {
+    m_hInst = hInst;
+    m_cfg = AppConfig::Load();
+
+    WNDCLASSEXW wc{ sizeof(wc) };
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"AuraBarOverlayClass";
+    RegisterClassExW(&wc);
+
+    // WS_EX_NOREDIRECTIONBITMAP: Máximo rendimiento con DirectComposition (alfa real por píxel)
+    // WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE: Nunca roba foco ni sale en Alt+Tab
+    DWORD exStyle = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+    m_hwnd = CreateWindowExW(exStyle, wc.lpszClassName, L"AuraBar", WS_POPUP,
+                             0, 0, 460, 165, nullptr, nullptr, hInst, this);
+    if (!m_hwnd) return false;
+
+    PositionWindowOnMonitor();
+    UINT pxW = static_cast<UINT>(WIN_DIP_W * m_dpi / 96.0f);
+    UINT pxH = static_cast<UINT>(WIN_DIP_H * m_dpi / 96.0f);
+    if (!m_renderer.Initialize(m_hwnd, pxW, pxH, m_dpi)) return false;
+
+    // Inicializar estado base de energía antes de registrar notificaciones nativas
+    SYSTEM_POWER_STATUS sps{};
+    if (GetSystemPowerStatus(&sps) && (sps.BatteryFlag & 128) == 0 &&
+        sps.BatteryLifePercent != 255 && sps.BatteryLifePercent <= 100) {
+        m_lastAcLineStatus = sps.ACLineStatus;
+        m_sysStatus.hasBattery = true;
+        m_sysStatus.batteryPercent = static_cast<int>(sps.BatteryLifePercent);
+        m_sysStatus.isCharging = (sps.ACLineStatus == 1);
+    }
+    m_powerAcDcNotify = RegisterPowerSettingNotification(
+        m_hwnd, &GUID_ACDC_POWER_SOURCE, DEVICE_NOTIFY_WINDOW_HANDLE);
+    m_powerBatteryNotify = RegisterPowerSettingNotification(
+        m_hwnd, &GUID_BATTERY_PERCENTAGE_REMAINING, DEVICE_NOTIFY_WINDOW_HANDLE);
+
+    SetupTrayIcon();
+    RegisterGlobalHotkey();
+
+    m_audio.Start();
+    m_media.Start();
+    m_volumeLevel = m_audio.GetMasterVolume();
+
+    m_lastFrame = std::chrono::steady_clock::now();
+    m_lastSysQuery = m_lastFrame - std::chrono::seconds(10);
+    m_pixelShiftTimer = m_lastFrame;
+
+    // Timer ligero (60 ms) que mantiene el sistema reactivo cuando el bucle duerme en 0% CPU
+    SetTimer(m_hwnd, TIMER_IDLE_ID, 60, nullptr);
+    ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+    return true;
+}
+
+void AuraBarApp::PositionWindowOnMonitor() {
+    m_monitor = SystemMonitor::GetMonitorByIndex(m_cfg.monitorIndex);
+    UINT dpi = GetDpiForWindow(m_hwnd);
+    if (dpi == 0) dpi = 96;
+    m_dpi = static_cast<float>(dpi);
+
+    int pxW = static_cast<int>(WIN_DIP_W * m_dpi / 96.0f);
+    int pxH = static_cast<int>(WIN_DIP_H * m_dpi / 96.0f);
+    int monW = m_monitor.bounds.right - m_monitor.bounds.left;
+    int x = m_monitor.bounds.left + (monW - pxW) / 2;
+    int y = m_monitor.bounds.top;
+
+    SetWindowPos(m_hwnd, HWND_TOPMOST, x, y, pxW, pxH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    m_renderer.Resize(static_cast<UINT>(pxW), static_cast<UINT>(pxH), m_dpi);
+}
+
+void AuraBarApp::SetupTrayIcon() {
+    m_trayIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    m_nid.cbSize = sizeof(m_nid);
+    m_nid.hWnd = m_hwnd;
+    m_nid.uID = 1;
+    m_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    m_nid.uCallbackMessage = WM_TRAYICON;
+    m_nid.hIcon = m_trayIcon;
+    wcscpy_s(m_nid.szTip, L"AuraBar - Dynamic Notch");
+    Shell_NotifyIconW(NIM_ADD, &m_nid);
+}
+
+void AuraBarApp::ShowTrayMenu() {
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, ID_TRAY_TOGGLE, m_manualHidden ? L"Mostrar AuraBar" : L"Ocultar AuraBar");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (m_cfg.style == BarStyle::MacBookNotch ? MF_CHECKED : 0),
+                ID_TRAY_STYLE_MAC, L"Estilo MacBook (Notch)");
+    AppendMenuW(menu, MF_STRING | (m_cfg.style == BarStyle::IPhonePill ? MF_CHECKED : 0),
+                ID_TRAY_STYLE_IPHONE, L"Estilo iPhone (Pill)");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, ID_TRAY_SETTINGS, L"Configuración y Atajo...");
+    AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"Salir");
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    SetForegroundWindow(m_hwnd);
+    TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, m_hwnd, nullptr);
+    DestroyMenu(menu);
+}
+
+void AuraBarApp::RegisterGlobalHotkey() {
+    UnregisterHotKey(m_hwnd, HOTKEY_ID);
+    RegisterHotKey(m_hwnd, HOTKEY_ID, m_cfg.hotkeyMods | MOD_NOREPEAT, m_cfg.hotkeyVk);
+}
+
+void AuraBarApp::ApplyConfig(const AppConfig& newCfg) {
+    m_cfg = newCfg;
+    RegisterGlobalHotkey();
+    PositionWindowOnMonitor();
+    m_animating = true;
+}
+
+void AuraBarApp::UpdateClickThrough(POINT cursorScreen) {
+    RECT wr{};
+    GetWindowRect(m_hwnd, &wr);
+    float dipX = (cursorScreen.x - wr.left) * 96.0f / m_dpi;
+    float dipY = (cursorScreen.y - wr.top) * 96.0f / m_dpi;
+
+    bool ctrlHeld = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool visible = m_spOpacity.value > 0.15f;
+    bool overPill = visible && PointInRect(dipX, dipY, m_renderer.GetHitTargets().pillBounds);
+
+    m_isHoveringPill = overPill && !ctrlHeld;
+
+    // Click-Through dinámico: fuera de la píldora o manteniendo Ctrl, los clics pasan a navegador/IDE
+    bool wantTransparent = !overPill || ctrlHeld;
+    if (wantTransparent != m_isClickThrough) {
+        m_isClickThrough = wantTransparent;
+        LONG_PTR ex = GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE);
+        if (wantTransparent) ex |= WS_EX_TRANSPARENT;
+        else ex &= ~WS_EX_TRANSPARENT;
+        SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, ex);
+    }
+}
+
+void AuraBarApp::UpdateLogic(float dt) {
+    auto now = std::chrono::steady_clock::now();
+    m_pomodoro.Update();
+
+    // Consultar estado de sistema (pantalla completa, maximizadas, batería, red) cada 400 ms
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - m_lastSysQuery).count() >= 400) {
+        m_sysStatus = SystemMonitor::QueryStatus(m_hwnd, m_monitor.handle);
+        m_lastSysQuery = now;
+    }
+
+    // Protección OLED Pixel-Shift (desplaza 1 px cada 3 minutos)
+    if (m_cfg.oledPixelShift) {
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - m_pixelShiftTimer).count() >= 180) {
+            m_pixelShiftTimer = now;
+            static int phase = 0;
+            phase = (phase + 1) % 4;
+            m_pixelShiftX = (phase == 1) ? 1.0f : (phase == 3 ? -1.0f : 0.0f);
+            m_pixelShiftY = (phase == 2) ? 1.0f : 0.0f;
+        }
+    } else {
+        m_pixelShiftX = m_pixelShiftY = 0.0f;
+    }
+
+    // Activación magnética anti-accidentes: solo el 20% central del borde superior durante 180 ms
+    POINT pt{};
+    GetCursorPos(&pt);
+    UpdateClickThrough(pt);
+
+    int monW = m_monitor.bounds.right - m_monitor.bounds.left;
+    int centerStart = m_monitor.bounds.left + static_cast<int>(monW * 0.40f);
+    int centerEnd   = m_monitor.bounds.left + static_cast<int>(monW * 0.60f);
+    bool atTopCenter = (pt.y <= m_monitor.bounds.top + 2 && pt.y >= m_monitor.bounds.top - 2 &&
+                        pt.x >= centerStart && pt.x <= centerEnd);
+
+    if (atTopCenter) {
+        if (!m_inEdgeZone) {
+            m_inEdgeZone = true;
+            m_edgeHoverStart = now;
+        } else if (std::chrono::duration_cast<std::chrono::milliseconds>(now - m_edgeHoverStart).count() >= 180) {
+            m_edgeTriggered = true;
+        }
+    } else {
+        m_inEdgeZone = false;
+        if (!m_isHoveringPill) m_edgeTriggered = false;
+    }
+
+    MediaSnapshot media = m_media.GetSnapshot();
+    bool volHudActive = (now < m_volumeHudUntil);
+    bool powerHudActive = (m_powerHudMode != PowerHudMode::None && now < m_powerHudUntil);
+    if (!powerHudActive && m_powerHudMode != PowerHudMode::None) {
+        m_powerHudMode = PowerHudMode::None;
+    }
+
+    // Determinar visibilidad y expansión
+    bool hideForFullscreen = m_sysStatus.isFullscreenApp;
+    bool hideForMax = m_cfg.autoHideMaximized && m_sysStatus.isForegroundMaximized &&
+                      !m_edgeTriggered && !m_isHoveringPill && !volHudActive && !powerHudActive;
+    bool hideForIdle = m_cfg.hideWhenIdle && !media.hasSession && !m_pomodoro.IsActiveOrStarted() &&
+                       !m_edgeTriggered && !m_isHoveringPill && !volHudActive && !powerHudActive;
+    bool shouldHide = m_manualHidden || hideForFullscreen || hideForMax || hideForIdle;
+    bool shouldExpand = !shouldHide && (m_isHoveringPill || m_edgeTriggered);
+
+    // Suspender captura WASAPI cuando está oculto o pausado (0% CPU)
+    m_audio.SetCaptureEnabled(!shouldHide && media.isPlaying);
+
+    // Objetivos de física de resorte
+    if (shouldHide) {
+        m_spOpacity.target = 0.0f;
+        m_spHeight.target = 6.0f;
+        m_spWidth.target = 140.0f;
+        m_spExpand.target = 0.0f;
+        m_spTop.target = 0.0f;
+    } else if (shouldExpand) {
+        m_spOpacity.target = 1.0f;
+        m_spWidth.target = 396.0f;
+        m_spHeight.target = 132.0f;
+        m_spExpand.target = 1.0f;
+        m_spTop.target = (m_cfg.style == BarStyle::MacBookNotch) ? 0.0f : 10.0f;
+    } else if (powerHudActive) {
+        m_spOpacity.target = 1.0f;
+        if (m_powerHudMode == PowerHudMode::Charging) {
+            m_spWidth.target = media.hasSession ? 344.0f : 268.0f;
+            m_spHeight.target = media.hasSession ? 40.0f : 44.0f;
+        } else {
+            m_spWidth.target = media.hasSession ? 336.0f : 244.0f;
+            m_spHeight.target = 38.0f;
+        }
+        m_spExpand.target = 0.0f;
+        m_spTop.target = (m_cfg.style == BarStyle::MacBookNotch) ? 0.0f : 10.0f;
+    } else {
+        m_spOpacity.target = 1.0f;
+        m_spWidth.target = media.hasSession ? 250.0f : (m_pomodoro.IsActiveOrStarted() ? 168.0f : 124.0f);
+        m_spHeight.target = (m_cfg.style == BarStyle::MacBookNotch) ? 32.0f : 34.0f;
+        m_spExpand.target = 0.0f;
+        m_spTop.target = (m_cfg.style == BarStyle::MacBookNotch) ? 0.0f : 10.0f;
+    }
+    m_spVolHud.target = volHudActive ? 1.0f : 0.0f;
+    m_spPowerHud.target = powerHudActive ? 1.0f : 0.0f;
+
+    bool moving = false;
+    moving |= m_spWidth.Update(dt);
+    moving |= m_spHeight.Update(dt);
+    moving |= m_spTop.Update(dt);
+    moving |= m_spOpacity.Update(dt);
+    moving |= m_spExpand.Update(dt);
+    moving |= m_spVolHud.Update(dt);
+    moving |= m_spPowerHud.Update(dt);
+    m_animating = moving;
+
+    if (m_spPowerHud.value <= 0.01f && !powerHudActive) {
+        m_displayPowerMode = PowerHudMode::None;
+    }
+
+    // Marquee suave para títulos largos en modo compacto
+    if (!shouldHide && !shouldExpand && media.hasSession && media.title.size() > 16) {
+        m_marqueeOffset += 22.0f * dt;
+        float maxScroll = static_cast<float>(media.title.size()) * 6.5f;
+        if (m_marqueeOffset > maxScroll) m_marqueeOffset = -20.0f;
+    } else {
+        m_marqueeOffset = 0.0f;
+    }
+
+    // Construir estado y renderizar
+    RenderState rs;
+    rs.style = m_cfg.style;
+    rs.width = m_spWidth.value;
+    rs.height = m_spHeight.value;
+    rs.topOffset = m_spTop.value;
+    rs.opacity = m_spOpacity.value;
+    rs.expandProgress = m_spExpand.value;
+    rs.marqueeOffset = std::max(0.0f, m_marqueeOffset);
+    rs.pixelShiftX = m_pixelShiftX;
+    rs.pixelShiftY = m_pixelShiftY;
+    rs.volumeHudAlpha = m_spVolHud.value;
+    rs.volumeLevel = m_volumeLevel;
+    rs.powerMode = m_displayPowerMode;
+    rs.powerHudAlpha = m_spPowerHud.value;
+    rs.powerPulseTime = (m_displayPowerMode != PowerHudMode::None)
+        ? std::chrono::duration<float>(now - m_powerHudStart).count()
+        : 0.0f;
+    rs.media = std::move(media);
+    rs.sys = m_sysStatus;
+    rs.bars = m_audio.GetBars();
+    rs.pomodoro = m_pomodoro;
+
+    m_renderer.Render(rs);
+}
+
+bool AuraBarApp::NeedsHighFps() const {
+    auto now = std::chrono::steady_clock::now();
+    if (m_animating) return true;
+    if (now < m_volumeHudUntil) return true;
+    if (now < m_powerHudUntil) return true;
+    if (m_spOpacity.value > 0.05f && m_media.GetSnapshot().isPlaying) return true;
+    return false;
+}
+
+void AuraBarApp::HandlePowerBroadcast(WPARAM wParam, LPARAM lParam) {
+    if (wParam == PBT_POWERSETTINGCHANGE) {
+        if (!lParam) return;
+        const auto* pbs = reinterpret_cast<const POWERBROADCAST_SETTING*>(lParam);
+        if (!IsEqualGUID(pbs->PowerSetting, GUID_ACDC_POWER_SOURCE) &&
+            !IsEqualGUID(pbs->PowerSetting, GUID_BATTERY_PERCENTAGE_REMAINING)) {
+            return;
+        }
+    } else if (wParam != PBT_APMPOWERSTATUSCHANGE) {
+        return;
+    }
+
+    SYSTEM_POWER_STATUS sps{};
+    if (!GetSystemPowerStatus(&sps)) return;
+
+    // Ignorar silenciosamente equipos sin batería física (PC de escritorio)
+    if ((sps.BatteryFlag & 128) != 0 || sps.BatteryLifePercent == 255 || sps.BatteryLifePercent > 100) {
+        return;
+    }
+
+    m_sysStatus.hasBattery = true;
+    m_sysStatus.batteryPercent = static_cast<int>(sps.BatteryLifePercent);
+    m_sysStatus.isCharging = (sps.ACLineStatus == 1);
+
+    auto now = std::chrono::steady_clock::now();
+    if (m_lastAcLineStatus == 0 && sps.ACLineStatus == 1) {
+        m_lowBatteryAlerted = false;
+        m_powerHudMode = PowerHudMode::Charging;
+        m_displayPowerMode = PowerHudMode::Charging;
+        m_powerHudStart = now;
+        m_powerHudUntil = now + std::chrono::milliseconds(2000);
+        m_animating = true;
+    } else if (sps.ACLineStatus == 1) {
+        m_lowBatteryAlerted = false;
+        if (m_powerHudMode == PowerHudMode::LowBattery) {
+            m_powerHudMode = PowerHudMode::None;
+            m_powerHudUntil = now;
+            m_animating = true;
+        }
+    } else if (sps.ACLineStatus == 0) {
+        if (sps.BatteryLifePercent <= 20) {
+            if (!m_lowBatteryAlerted) {
+                m_lowBatteryAlerted = true;
+                m_powerHudMode = PowerHudMode::LowBattery;
+                m_displayPowerMode = PowerHudMode::LowBattery;
+                m_powerHudStart = now;
+                m_powerHudUntil = now + std::chrono::milliseconds(2500);
+                m_animating = true;
+            }
+        } else {
+            m_lowBatteryAlerted = false;
+        }
+    }
+
+    m_lastAcLineStatus = sps.ACLineStatus;
+}
+
+void AuraBarApp::HandleLeftClick(float dipX, float dipY) {
+    if (m_spExpand.value < 0.6f) return;
+    const auto& hits = m_renderer.GetHitTargets();
+
+    if (PointInRect(dipX, dipY, hits.prevBtn)) {
+        m_media.EnqueueCommand({ MediaCommandType::Previous });
+    } else if (PointInRect(dipX, dipY, hits.playBtn)) {
+        m_media.EnqueueCommand({ MediaCommandType::PlayPause });
+    } else if (PointInRect(dipX, dipY, hits.nextBtn)) {
+        m_media.EnqueueCommand({ MediaCommandType::Next });
+    } else if (PointInRect(dipX, dipY, hits.progressBar)) {
+        auto snap = m_media.GetSnapshot();
+        if (snap.durationSec > 0.1) {
+            float ratio = std::clamp((dipX - hits.progressBar.left) / (hits.progressBar.right - hits.progressBar.left), 0.0f, 1.0f);
+            m_media.EnqueueCommand({ MediaCommandType::Seek, ratio * snap.durationSec });
+        }
+    } else if (PointInRect(dipX, dipY, hits.pomoToggleBtn)) {
+        m_pomodoro.Toggle();
+        m_animating = true;
+    } else if (PointInRect(dipX, dipY, hits.pomoResetBtn)) {
+        m_pomodoro.ResetOrSwitch();
+        m_animating = true;
+    }
+}
+
+int AuraBarApp::Run() {
+    MSG msg{};
+    while (true) {
+        if (NeedsHighFps()) {
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) return static_cast<int>(msg.wParam);
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            auto now = std::chrono::steady_clock::now();
+            float dt = std::chrono::duration<float>(now - m_lastFrame).count();
+            m_lastFrame = now;
+            UpdateLogic(dt);
+            DwmFlush(); // Sincronización exacta con la tasa de refresco (120 / 165 Hz)
+        } else {
+            // Modo reposo 0% CPU: bloquea en cola de mensajes hasta un evento o tick de 60 ms
+            BOOL res = GetMessageW(&msg, nullptr, 0, 0);
+            if (res <= 0) return static_cast<int>(msg.wParam);
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+void AuraBarApp::Shutdown() {
+    m_settings.Close();
+    if (m_powerAcDcNotify) {
+        UnregisterPowerSettingNotification(m_powerAcDcNotify);
+        m_powerAcDcNotify = nullptr;
+    }
+    if (m_powerBatteryNotify) {
+        UnregisterPowerSettingNotification(m_powerBatteryNotify);
+        m_powerBatteryNotify = nullptr;
+    }
+    UnregisterHotKey(m_hwnd, HOTKEY_ID);
+    Shell_NotifyIconW(NIM_DELETE, &m_nid);
+    m_audio.Stop();
+    m_media.Stop();
+}
+
+LRESULT CALLBACK AuraBarApp::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* self = reinterpret_cast<AuraBarApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        self = reinterpret_cast<AuraBarApp*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        return TRUE;
+    }
+    if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+    switch (msg) {
+    case WM_TIMER:
+        if (wParam == TIMER_IDLE_ID && !self->NeedsHighFps()) {
+            auto now = std::chrono::steady_clock::now();
+            float dt = std::chrono::duration<float>(now - self->m_lastFrame).count();
+            self->m_lastFrame = now;
+            self->UpdateLogic(std::min(dt, 0.033f));
+        }
+        return 0;
+
+    case WM_HOTKEY:
+        if (wParam == HOTKEY_ID) {
+            self->m_manualHidden = !self->m_manualHidden;
+            self->m_animating = true;
+        }
+        return 0;
+
+    case WM_LBUTTONUP: {
+        float dipX = static_cast<short>(LOWORD(lParam)) * 96.0f / self->m_dpi;
+        float dipY = static_cast<short>(HIWORD(lParam)) * 96.0f / self->m_dpi;
+        self->HandleLeftClick(dipX, dipY);
+        return 0;
+    }
+
+    case WM_RBUTTONUP:
+        // Clic derecho rápido sobre el Notch: Play/Pause sin robar foco
+        self->m_media.EnqueueCommand({ MediaCommandType::PlayPause });
+        return 0;
+
+    case WM_MOUSEWHEEL: {
+        short delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        float step = (delta > 0) ? 0.05f : -0.05f;
+        self->m_volumeLevel = self->m_audio.AdjustMasterVolume(step);
+        self->m_volumeHudUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        self->m_animating = true;
+        return 0;
+    }
+
+    case WM_TRAYICON:
+        if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
+            self->ShowTrayMenu();
+        } else if (lParam == WM_LBUTTONDBLCLK) {
+            self->m_settings.Show(self->m_hInst, self->m_cfg, [self](const AppConfig& c) { self->ApplyConfig(c); });
+        }
+        return 0;
+
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case ID_TRAY_TOGGLE:
+            self->m_manualHidden = !self->m_manualHidden;
+            self->m_animating = true;
+            break;
+        case ID_TRAY_STYLE_MAC:
+            self->m_cfg.style = BarStyle::MacBookNotch;
+            self->m_cfg.Save();
+            self->m_animating = true;
+            break;
+        case ID_TRAY_STYLE_IPHONE:
+            self->m_cfg.style = BarStyle::IPhonePill;
+            self->m_cfg.Save();
+            self->m_animating = true;
+            break;
+        case ID_TRAY_SETTINGS:
+            self->m_settings.Show(self->m_hInst, self->m_cfg, [self](const AppConfig& c) { self->ApplyConfig(c); });
+            break;
+        case ID_TRAY_EXIT:
+            PostQuitMessage(0);
+            break;
+        }
+        return 0;
+
+    case WM_POWERBROADCAST:
+        if (wParam == PBT_APMPOWERSTATUSCHANGE || wParam == PBT_POWERSETTINGCHANGE) {
+            self->HandlePowerBroadcast(wParam, lParam);
+        }
+        return TRUE;
+
+    case WM_DPICHANGED:
+    case WM_DISPLAYCHANGE:
+        self->PositionWindowOnMonitor();
+        self->m_animating = true;
+        return 0;
+
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
