@@ -4,6 +4,22 @@
 #include <algorithm>
 #include <cmath>
 
+#ifndef WM_WTSSESSION_CHANGE
+#define WM_WTSSESSION_CHANGE 0x02B1
+#endif
+#ifndef NOTIFY_FOR_THIS_SESSION
+#define NOTIFY_FOR_THIS_SESSION 0
+#endif
+#ifndef WTS_SESSION_LOGON
+#define WTS_SESSION_LOGON 0x5
+#endif
+#ifndef WTS_SESSION_UNLOCK
+#define WTS_SESSION_UNLOCK 0x8
+#endif
+
+using WtsRegisterFn = BOOL(WINAPI*)(HWND, DWORD);
+using WtsUnregisterFn = BOOL(WINAPI*)(HWND);
+
 enum TrayMenuCmd {
     ID_TRAY_TOGGLE = 2001,
     ID_TRAY_STYLE_MAC,
@@ -57,6 +73,22 @@ bool AuraBarApp::Initialize(HINSTANCE hInst) {
         m_hwnd, &GUID_ACDC_POWER_SOURCE, DEVICE_NOTIFY_WINDOW_HANDLE);
     m_powerBatteryNotify = RegisterPowerSettingNotification(
         m_hwnd, &GUID_BATTERY_PERCENTAGE_REMAINING, DEVICE_NOTIFY_WINDOW_HANDLE);
+
+    m_wtsDll = GetModuleHandleW(L"wtsapi32.dll");
+    if (!m_wtsDll) {
+        m_wtsDll = LoadLibraryW(L"wtsapi32.dll");
+        m_wtsLoadedByUs = (m_wtsDll != nullptr);
+    }
+    if (m_wtsDll) {
+        auto regFn = reinterpret_cast<WtsRegisterFn>(GetProcAddress(m_wtsDll, "WTSRegisterSessionNotification"));
+        if (regFn && regFn(m_hwnd, NOTIFY_FOR_THIS_SESSION)) {
+            m_wtsRegistered = true;
+        }
+    }
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    m_lastClockMinute = st.wMinute;
 
     SetupTrayIcon();
     RegisterGlobalHotkey();
@@ -261,7 +293,13 @@ void AuraBarApp::UpdateLogic(float dt) {
         m_spTop.target = (m_cfg.style == BarStyle::MacBookNotch) ? 0.0f : 10.0f;
     } else {
         m_spOpacity.target = 1.0f;
-        m_spWidth.target = media.hasSession ? 250.0f : (m_pomodoro.IsActiveOrStarted() ? 168.0f : 124.0f);
+        if (media.isPlaying) {
+            m_spWidth.target = 250.0f;
+        } else if (m_pomodoro.IsActiveOrStarted()) {
+            m_spWidth.target = 168.0f;
+        } else {
+            m_spWidth.target = m_sysStatus.hasBattery ? 254.0f : 194.0f;
+        }
         m_spHeight.target = (m_cfg.style == BarStyle::MacBookNotch) ? 32.0f : 34.0f;
         m_spExpand.target = 0.0f;
         m_spTop.target = (m_cfg.style == BarStyle::MacBookNotch) ? 0.0f : 10.0f;
@@ -390,6 +428,17 @@ void AuraBarApp::HandlePowerBroadcast(WPARAM wParam, LPARAM lParam) {
     m_lastAcLineStatus = sps.ACLineStatus;
 }
 
+void AuraBarApp::HandleWakeOrUnlock() {
+    m_monitor = SystemMonitor::GetMonitorByIndex(m_cfg.monitorIndex);
+    PositionWindowOnMonitor();
+    SetTimer(m_hwnd, TIMER_IDLE_ID, 60, nullptr);
+    auto now = std::chrono::steady_clock::now();
+    m_lastFrame = now;
+    m_lastSysQuery = now - std::chrono::seconds(10);
+    m_animating = true;
+    UpdateLogic(0.016f);
+}
+
 void AuraBarApp::HandleLeftClick(float dipX, float dipY) {
     if (m_spExpand.value < 0.6f) return;
     const auto& hits = m_renderer.GetHitTargets();
@@ -445,6 +494,16 @@ void AuraBarApp::Shutdown() {
         UnregisterPowerSettingNotification(m_powerAcDcNotify);
         m_powerAcDcNotify = nullptr;
     }
+    if (m_wtsRegistered && m_wtsDll) {
+        auto unregFn = reinterpret_cast<WtsUnregisterFn>(GetProcAddress(m_wtsDll, "WTSUnRegisterSessionNotification"));
+        if (unregFn) unregFn(m_hwnd);
+        m_wtsRegistered = false;
+    }
+    if (m_wtsLoadedByUs && m_wtsDll) {
+        FreeLibrary(m_wtsDll);
+        m_wtsDll = nullptr;
+        m_wtsLoadedByUs = false;
+    }
     if (m_powerBatteryNotify) {
         UnregisterPowerSettingNotification(m_powerBatteryNotify);
         m_powerBatteryNotify = nullptr;
@@ -468,6 +527,11 @@ LRESULT CALLBACK AuraBarApp::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
     switch (msg) {
     case WM_TIMER:
         if (wParam == TIMER_IDLE_ID && !self->NeedsHighFps()) {
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+            if (st.wMinute != self->m_lastClockMinute) {
+                self->m_lastClockMinute = st.wMinute;
+            }
             auto now = std::chrono::steady_clock::now();
             float dt = std::chrono::duration<float>(now - self->m_lastFrame).count();
             self->m_lastFrame = now;
@@ -557,10 +621,20 @@ LRESULT CALLBACK AuraBarApp::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         return 0;
 
     case WM_POWERBROADCAST:
-        if (wParam == PBT_APMPOWERSTATUSCHANGE || wParam == PBT_POWERSETTINGCHANGE) {
+        if (wParam == PBT_APMSUSPEND) {
+            self->m_lastFrame = std::chrono::steady_clock::now();
+        } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+            self->HandleWakeOrUnlock();
+        } else if (wParam == PBT_APMPOWERSTATUSCHANGE || wParam == PBT_POWERSETTINGCHANGE) {
             self->HandlePowerBroadcast(wParam, lParam);
         }
         return TRUE;
+
+    case WM_WTSSESSION_CHANGE:
+        if (wParam == WTS_SESSION_UNLOCK || wParam == WTS_SESSION_LOGON) {
+            self->HandleWakeOrUnlock();
+        }
+        return 0;
 
     case WM_DPICHANGED:
     case WM_DISPLAYCHANGE:

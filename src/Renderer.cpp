@@ -27,6 +27,13 @@ bool Renderer::Initialize(HWND hwnd, UINT pixelWidth, UINT pixelHeight, float dp
                                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 10.5f, L"es-PE", &m_fontSmall);
     m_dwrite->CreateTextFormat(L"Segoe MDL2 Assets", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
                                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 15.0f, L"es-PE", &m_fontIcon);
+    m_dwrite->CreateTextFormat(L"Segoe UI Variable Display", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                               DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.0f, L"es-PE", &m_fontClockTime);
+    m_dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM,
+                               DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 10.0f, L"es-PE", &m_fontClockDate);
+    if (SUCCEEDED(m_dwrite->CreateTypography(&m_tabularTypography)) && m_tabularTypography) {
+        m_tabularTypography->AddFontFeature({ DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, 1 });
+    }
 
     if (m_fontTitle) {
         m_fontTitle->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -43,6 +50,14 @@ bool Renderer::Initialize(HWND hwnd, UINT pixelWidth, UINT pixelHeight, float dp
     if (m_fontIcon) {
         m_fontIcon->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         m_fontIcon->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+    if (m_fontClockTime) {
+        m_fontClockTime->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        m_fontClockTime->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+    if (m_fontClockDate) {
+        m_fontClockDate->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        m_fontClockDate->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
 
     return CreateDeviceResources();
@@ -81,6 +96,7 @@ bool Renderer::CreateDeviceResources() {
     m_dc->SetDpi(m_dpi, m_dpi);
     m_dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     m_dc->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), &m_brush);
+    m_dc->CreateSolidColorBrush(D2D1::ColorF(0.220f, 0.741f, 0.973f, 1.0f), &m_clockAccentBrush);
 
     if (FAILED(DCompositionCreateDevice(dxgiDevice.Get(), IID_PPV_ARGS(&m_dcompDevice)))) return false;
     if (FAILED(m_dcompDevice->CreateTargetForHwnd(m_hwnd, TRUE, &m_dcompTarget))) return false;
@@ -246,12 +262,30 @@ void Renderer::DrawNotchShape(const RenderState& st, const D2D1_RECT_F& rect) {
                 m_dc->DrawGeometry(geo.Get(), m_brush.Get(), 3.2f + burst * 2.6f);
             }
 
-            float powerBorderAlpha = (st.powerMode == PowerHudMode::Charging)
-                ? (0.78f + 0.20f * pulse)
-                : (0.76f + 0.14f * pulse);
-            float borderAlpha = (0.32f * (1.0f - pt) + powerBorderAlpha * pt) * st.opacity;
-            m_brush->SetColor(D2D1::ColorF(borderCol.r, borderCol.g, borderCol.b, borderAlpha));
-            m_dc->DrawGeometry(geo.Get(), m_brush.Get(), 1.0f + 0.65f * pt);
+            if (pt <= 0.02f && !st.media.isPlaying && !st.pomodoro.IsActiveOrStarted()) {
+                D2D1_GRADIENT_STOP stops[2] = {
+                    { 0.0f, D2D1::ColorF(0.220f, 0.741f, 0.973f, 0.28f * st.opacity) },
+                    { 1.0f, D2D1::ColorF(0.506f, 0.549f, 0.973f, 0.22f * st.opacity) }
+                };
+                ComPtr<ID2D1GradientStopCollection> stopCol;
+                ComPtr<ID2D1LinearGradientBrush> gradBrush;
+                if (SUCCEEDED(m_dc->CreateGradientStopCollection(stops, 2, &stopCol)) &&
+                    SUCCEEDED(m_dc->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(rect.left, rect.top), D2D1::Point2F(rect.right, rect.bottom)),
+                        stopCol.Get(), &gradBrush))) {
+                    m_dc->DrawGeometry(geo.Get(), gradBrush.Get(), 1.0f);
+                } else {
+                    m_brush->SetColor(D2D1::ColorF(borderCol.r, borderCol.g, borderCol.b, 0.32f * st.opacity));
+                    m_dc->DrawGeometry(geo.Get(), m_brush.Get(), 1.0f);
+                }
+            } else {
+                float powerBorderAlpha = (st.powerMode == PowerHudMode::Charging)
+                    ? (0.78f + 0.20f * pulse)
+                    : (0.76f + 0.14f * pulse);
+                float borderAlpha = (0.32f * (1.0f - pt) + powerBorderAlpha * pt) * st.opacity;
+                m_brush->SetColor(D2D1::ColorF(borderCol.r, borderCol.g, borderCol.b, borderAlpha));
+                m_dc->DrawGeometry(geo.Get(), m_brush.Get(), 1.0f + 0.65f * pt);
+            }
         }
     } else {
         // Estilo iPhone: cápsula flotante completamente redondeada con tinte ambiental sutil
@@ -277,12 +311,30 @@ void Renderer::DrawNotchShape(const RenderState& st, const D2D1_RECT_F& rect) {
             m_dc->DrawRoundedRectangle(rr, m_brush.Get(), 3.2f + burst * 2.6f);
         }
 
-        float powerBorderAlpha = (st.powerMode == PowerHudMode::Charging)
-            ? (0.78f + 0.20f * pulse)
-            : (0.76f + 0.14f * pulse);
-        float borderAlpha = (0.42f * (1.0f - pt) + powerBorderAlpha * pt) * st.opacity;
-        m_brush->SetColor(D2D1::ColorF(borderCol.r, borderCol.g, borderCol.b, borderAlpha));
-        m_dc->DrawRoundedRectangle(rr, m_brush.Get(), 1.1f + 0.6f * pt);
+        if (pt <= 0.02f && !st.media.isPlaying && !st.pomodoro.IsActiveOrStarted()) {
+            D2D1_GRADIENT_STOP stops[2] = {
+                { 0.0f, D2D1::ColorF(0.220f, 0.741f, 0.973f, 0.28f * st.opacity) },
+                { 1.0f, D2D1::ColorF(0.506f, 0.549f, 0.973f, 0.22f * st.opacity) }
+            };
+            ComPtr<ID2D1GradientStopCollection> stopCol;
+            ComPtr<ID2D1LinearGradientBrush> gradBrush;
+            if (SUCCEEDED(m_dc->CreateGradientStopCollection(stops, 2, &stopCol)) &&
+                SUCCEEDED(m_dc->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(rect.left, rect.top), D2D1::Point2F(rect.right, rect.bottom)),
+                    stopCol.Get(), &gradBrush))) {
+                m_dc->DrawRoundedRectangle(rr, gradBrush.Get(), 1.0f);
+            } else {
+                m_brush->SetColor(D2D1::ColorF(borderCol.r, borderCol.g, borderCol.b, 0.42f * st.opacity));
+                m_dc->DrawRoundedRectangle(rr, m_brush.Get(), 1.0f);
+            }
+        } else {
+            float powerBorderAlpha = (st.powerMode == PowerHudMode::Charging)
+                ? (0.78f + 0.20f * pulse)
+                : (0.76f + 0.14f * pulse);
+            float borderAlpha = (0.42f * (1.0f - pt) + powerBorderAlpha * pt) * st.opacity;
+            m_brush->SetColor(D2D1::ColorF(borderCol.r, borderCol.g, borderCol.b, borderAlpha));
+            m_dc->DrawRoundedRectangle(rr, m_brush.Get(), 1.1f + 0.6f * pt);
+        }
     }
 }
 
@@ -453,6 +505,162 @@ void Renderer::DrawPomodoroRing(float cx, float cy, float radius, float progress
     }
 }
 
+void Renderer::DrawCompactClock(const RenderState& st, const D2D1_RECT_F& rect, float alpha) {
+    SYSTEMTIME lt{};
+    GetLocalTime(&lt);
+
+    static constexpr const wchar_t* kDays[] = {
+        L"DOM", L"LUN", L"MAR", L"MI\u00C9", L"JUE", L"VIE", L"S\u00C1B"
+    };
+    static constexpr const wchar_t* kMonths[] = {
+        L"ENE", L"FEB", L"MAR", L"ABR", L"MAY", L"JUN",
+        L"JUL", L"AGO", L"SEP", L"OCT", L"NOV", L"DIC"
+    };
+
+    wchar_t timeStr[8]{};
+    swprintf_s(timeStr, L"%02u:%02u", lt.wHour, lt.wMinute);
+
+    wchar_t dateStr[16]{};
+    const wchar_t* dayName = (lt.wDayOfWeek < 7) ? kDays[lt.wDayOfWeek] : L"---";
+    const wchar_t* monthName = (lt.wMonth >= 1 && lt.wMonth <= 12) ? kMonths[lt.wMonth - 1] : L"---";
+    swprintf_s(dateStr, L"%s %u %s", dayName, lt.wDay, monthName);
+
+    float cy = (rect.top + rect.bottom) * 0.5f + st.pixelShiftY;
+    float rectH = rect.bottom - rect.top;
+
+    ComPtr<IDWriteTextLayout> timeLayout;
+    float timeW = 40.0f;
+    if (m_dwrite && m_fontClockTime) {
+        if (SUCCEEDED(m_dwrite->CreateTextLayout(timeStr, 5, m_fontClockTime.Get(), 100.0f, rectH, &timeLayout))) {
+            if (m_tabularTypography) {
+                timeLayout->SetTypography(m_tabularTypography.Get(), DWRITE_TEXT_RANGE{ 0, 5 });
+            }
+            if (m_clockAccentBrush) {
+                m_clockAccentBrush->SetColor(D2D1::ColorF(0.220f, 0.741f, 0.973f, alpha));
+                timeLayout->SetDrawingEffect(m_clockAccentBrush.Get(), DWRITE_TEXT_RANGE{ 2, 1 });
+            }
+            DWRITE_TEXT_METRICS tm{};
+            if (SUCCEEDED(timeLayout->GetMetrics(&tm))) {
+                timeW = tm.widthIncludingTrailingWhitespace;
+            }
+        }
+    }
+
+    ComPtr<IDWriteTextLayout> dateLayout;
+    float dateW = 54.0f;
+    UINT32 dateLen = static_cast<UINT32>(wcslen(dateStr));
+    if (m_dwrite && m_fontClockDate) {
+        if (SUCCEEDED(m_dwrite->CreateTextLayout(dateStr, dateLen, m_fontClockDate.Get(), 120.0f, rectH, &dateLayout))) {
+            DWRITE_TEXT_METRICS dm{};
+            if (SUCCEEDED(dateLayout->GetMetrics(&dm))) {
+                dateW = dm.widthIncludingTrailingWhitespace;
+            }
+        }
+    }
+
+    const float badgeSize = 18.0f;
+    const float gap1 = 7.0f;
+    const float gap2 = 8.0f;
+    const float dotsW = 2.4f;
+    const float gap3 = 8.0f;
+    const float battGap = 8.0f;
+    const float battW = 22.3f;
+    const float pctGap = 4.0f;
+
+    ComPtr<IDWriteTextLayout> pctLayout;
+    float pctW = 0.0f;
+    if (st.sys.hasBattery && m_dwrite && m_fontClockDate) {
+        wchar_t pctStr[8]{};
+        swprintf_s(pctStr, L"%d%%", st.sys.batteryPercent);
+        UINT32 pctLen = static_cast<UINT32>(wcslen(pctStr));
+        if (SUCCEEDED(m_dwrite->CreateTextLayout(pctStr, pctLen, m_fontClockDate.Get(), 48.0f, rectH, &pctLayout))) {
+            if (m_tabularTypography) {
+                pctLayout->SetTypography(m_tabularTypography.Get(), DWRITE_TEXT_RANGE{ 0, pctLen });
+            }
+            DWRITE_TEXT_METRICS pm{};
+            if (SUCCEEDED(pctLayout->GetMetrics(&pm))) {
+                pctW = pm.widthIncludingTrailingWhitespace;
+            }
+        }
+    }
+
+    float totalW = badgeSize + gap1 + timeW + gap2 + dotsW + gap3 + dateW;
+    if (st.sys.hasBattery) {
+        totalW += battGap + battW + pctGap + pctW;
+    }
+
+    float startX = (rect.left + rect.right - totalW) * 0.5f + st.pixelShiftX;
+    float x = startX;
+
+    // 1. Badge de reloj analógico vivo (18x18 DIPs)
+    float badgeCx = x + badgeSize * 0.5f;
+    D2D1_ELLIPSE badgeEllipse = D2D1::Ellipse(D2D1::Point2F(badgeCx, cy), 9.0f, 9.0f);
+    m_brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.07f * alpha));
+    m_dc->FillEllipse(badgeEllipse, m_brush.Get());
+    m_brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.22f * alpha));
+    m_dc->DrawEllipse(badgeEllipse, m_brush.Get(), 1.0f);
+
+    constexpr float kPi = 3.14159265f;
+    float minAngle = ((static_cast<float>(lt.wMinute) + static_cast<float>(lt.wSecond) / 60.0f) / 60.0f) * 2.0f * kPi - kPi * 0.5f;
+    float hourAngle = ((static_cast<float>(lt.wHour % 12) + static_cast<float>(lt.wMinute) / 60.0f) / 12.0f) * 2.0f * kPi - kPi * 0.5f;
+
+    m_brush->SetColor(D2D1::ColorF(0.973f, 0.980f, 0.988f, 0.92f * alpha));
+    m_dc->DrawLine(
+        D2D1::Point2F(badgeCx, cy),
+        D2D1::Point2F(badgeCx + std::cos(hourAngle) * 4.2f, cy + std::sin(hourAngle) * 4.2f),
+        m_brush.Get(), 1.4f);
+    m_brush->SetColor(D2D1::ColorF(0.220f, 0.741f, 0.973f, 0.95f * alpha));
+    m_dc->DrawLine(
+        D2D1::Point2F(badgeCx, cy),
+        D2D1::Point2F(badgeCx + std::cos(minAngle) * 6.2f, cy + std::sin(minAngle) * 6.2f),
+        m_brush.Get(), 1.15f);
+    m_brush->SetColor(D2D1::ColorF(0.973f, 0.980f, 0.988f, alpha));
+    m_dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(badgeCx, cy), 1.0f, 1.0f), m_brush.Get());
+
+    x += badgeSize + gap1;
+
+    // 2. Hora digital tabular con ':' luminoso (#38BDF8)
+    if (timeLayout) {
+        m_brush->SetColor(D2D1::ColorF(0.973f, 0.980f, 0.988f, alpha));
+        m_dc->DrawTextLayout(D2D1::Point2F(x, rect.top + st.pixelShiftY), timeLayout.Get(), m_brush.Get());
+    }
+    x += timeW + gap2;
+
+    // 3. Separador de 3 puntos verticales
+    float dotsCx = x + dotsW * 0.5f;
+    m_brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.28f * alpha));
+    m_dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotsCx, cy - 4.0f), 1.1f, 1.1f), m_brush.Get());
+    m_dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotsCx, cy),        1.1f, 1.1f), m_brush.Get());
+    m_dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotsCx, cy + 4.0f), 1.1f, 1.1f), m_brush.Get());
+    x += dotsW + gap3;
+
+    // 4. Fecha corta en español (#94A3B8)
+    if (dateLayout) {
+        m_brush->SetColor(D2D1::ColorF(0.580f, 0.639f, 0.722f, alpha));
+        m_dc->DrawTextLayout(D2D1::Point2F(x, rect.top + st.pixelShiftY), dateLayout.Get(), m_brush.Get());
+    }
+    x += dateW;
+
+    // 5. Indicador de batería a la derecha (solo si hasBattery)
+    if (st.sys.hasBattery) {
+        x += battGap;
+        D2D1_COLOR_F battCol = st.sys.isCharging
+            ? D2D1::ColorF(0.204f, 0.827f, 0.600f, 1.0f)
+            : (st.sys.batteryPercent <= 20
+                ? D2D1::ColorF(0.961f, 0.620f, 0.043f, 1.0f)
+                : D2D1::ColorF(0.796f, 0.835f, 0.882f, 1.0f));
+        DrawBatteryIcon(x, cy, st.sys.batteryPercent, st.sys.isCharging, battCol, alpha);
+        x += battW + pctGap;
+        if (pctLayout) {
+            D2D1_COLOR_F txtCol = st.sys.isCharging
+                ? D2D1::ColorF(0.204f, 0.827f, 0.600f, alpha)
+                : D2D1::ColorF(0.796f, 0.835f, 0.882f, alpha);
+            m_brush->SetColor(txtCol);
+            m_dc->DrawTextLayout(D2D1::Point2F(x, rect.top + st.pixelShiftY), pctLayout.Get(), m_brush.Get());
+        }
+    }
+}
+
 void Renderer::DrawCompactContent(const RenderState& st, const D2D1_RECT_F& rect) {
     float alpha = (1.0f - std::clamp(st.expandProgress * 2.0f, 0.0f, 1.0f)) * st.opacity;
     if (alpha <= 0.02f) return;
@@ -460,7 +668,7 @@ void Renderer::DrawCompactContent(const RenderState& st, const D2D1_RECT_F& rect
     float cy = (rect.top + rect.bottom) * 0.5f + st.pixelShiftY;
     float padX = 12.0f;
 
-    if (st.media.hasSession) {
+    if (st.media.isPlaying) {
         // Ala izquierda: mini-carátula redondeada
         D2D1_RECT_F artR = D2D1::RectF(rect.left + padX + st.pixelShiftX, cy - 10.0f,
                                        rect.left + padX + 20.0f + st.pixelShiftX, cy + 10.0f);
@@ -506,24 +714,25 @@ void Renderer::DrawCompactContent(const RenderState& st, const D2D1_RECT_F& rect
         float powerAlpha = alpha * std::clamp((powerBlend - 0.12f) / 0.88f, 0.0f, 1.0f);
 
         if (clockAlpha > 0.02f) {
-            std::time_t now = std::time(nullptr);
-            std::tm localTm{};
-            localtime_s(&localTm, &now);
-            wchar_t timeBuf[16]{};
-            wcsftime(timeBuf, 16, L"%H:%M", &localTm);
+            if (!st.pomodoro.IsActiveOrStarted()) {
+                DrawCompactClock(st, rect, clockAlpha);
+            } else {
+                std::time_t now = std::time(nullptr);
+                std::tm localTm{};
+                localtime_s(&localTm, &now);
+                wchar_t timeBuf[16]{};
+                wcsftime(timeBuf, 16, L"%H:%M", &localTm);
 
-            std::wstring text = timeBuf;
-            if (st.pomodoro.IsActiveOrStarted()) {
-                text += L"  •  " + st.pomodoro.FormatTime();
-            }
-            m_brush->SetColor(D2D1::ColorF(0.88f, 0.88f, 0.92f, 0.85f * clockAlpha));
-            if (m_fontSmall) {
-                m_fontSmall->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                D2D1_RECT_F tr = rect;
-                tr.left += st.pixelShiftX; tr.right += st.pixelShiftX;
-                tr.top += st.pixelShiftY;  tr.bottom += st.pixelShiftY;
-                m_dc->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), m_fontSmall.Get(), tr, m_brush.Get());
-                m_fontSmall->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                std::wstring text = timeBuf + std::wstring(L"  \u2022  ") + st.pomodoro.FormatTime();
+                m_brush->SetColor(D2D1::ColorF(0.88f, 0.88f, 0.92f, 0.85f * clockAlpha));
+                if (m_fontSmall) {
+                    m_fontSmall->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    D2D1_RECT_F tr = rect;
+                    tr.left += st.pixelShiftX; tr.right += st.pixelShiftX;
+                    tr.top += st.pixelShiftY;  tr.bottom += st.pixelShiftY;
+                    m_dc->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), m_fontSmall.Get(), tr, m_brush.Get());
+                    m_fontSmall->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                }
             }
         }
 

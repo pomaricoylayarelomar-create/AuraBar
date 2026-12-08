@@ -29,6 +29,7 @@ private:
     void UpdateClickThrough(POINT cursorScreen);
     void HandleLeftClick(float dipX, float dipY);
     void HandlePowerBroadcast(WPARAM wParam, LPARAM lParam);
+    void HandleWakeOrUnlock();
     bool NeedsHighFps() const;
 
     static constexpr float WIN_DIP_W = 460.0f;
@@ -43,6 +44,10 @@ private:
     NOTIFYICONDATAW m_nid{};
     HPOWERNOTIFY m_powerAcDcNotify = nullptr;
     HPOWERNOTIFY m_powerBatteryNotify = nullptr;
+    HMODULE m_wtsDll = nullptr;
+    bool m_wtsLoadedByUs = false;
+    bool m_wtsRegistered = false;
+    WORD m_lastClockMinute = 0xFFFF;
     float m_dpi = 96.0f;
     MonitorInfo m_monitor{};
 

@@ -46,27 +46,72 @@ MonitorInfo SystemMonitor::GetMonitorByIndex(int index) {
 
 static bool IsDesktopOrShellWindow(HWND hwnd) {
     if (!hwnd) return true;
-    wchar_t cls[64]{};
-    GetClassNameW(hwnd, cls, 64);
-    std::wstring c(cls);
+    wchar_t className[64]{};
+    GetClassNameW(hwnd, className, 64);
+    std::wstring c(className);
     return (c == L"Progman" || c == L"WorkerW" || c == L"Shell_TrayWnd" ||
             c == L"Shell_SecondaryTrayWnd" || c == L"NotifyIconOverflowWindow");
+}
+
+static bool IsToolOrNoActivateWindow(HWND hwnd) {
+    LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    return (exStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0;
+}
+
+static bool IsSecureDesktopOrLockApp(HWND hwnd) {
+    HDESK hDesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (hDesk) {
+        wchar_t deskName[128]{};
+        DWORD needed = 0;
+        bool isWinlogon = GetUserObjectInformationW(hDesk, UOI_NAME, deskName, sizeof(deskName), &needed) &&
+                          _wcsicmp(deskName, L"Winlogon") == 0;
+        CloseDesktop(hDesk);
+        if (isWinlogon) return true;
+    }
+
+    if (!hwnd) return true;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) return false;
+
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return false;
+
+    wchar_t imgPath[MAX_PATH]{};
+    DWORD len = MAX_PATH;
+    bool isLockProc = false;
+    if (QueryFullProcessImageNameW(hProc, 0, imgPath, &len)) {
+        std::wstring path(imgPath, len);
+        size_t slash = path.find_last_of(L"\\/");
+        std::wstring exe = (slash != std::wstring::npos) ? path.substr(slash + 1) : path;
+        isLockProc = (_wcsicmp(exe.c_str(), L"LockApp.exe") == 0 ||
+                      _wcsicmp(exe.c_str(), L"LogonUI.exe") == 0 ||
+                      _wcsicmp(exe.c_str(), L"winlogon.exe") == 0);
+    }
+    CloseHandle(hProc);
+    return isLockProc;
 }
 
 SystemStatus SystemMonitor::QueryStatus(HWND ownWindow, HMONITOR targetMonitor) {
     SystemStatus st;
 
-    // 1. Detección de Pantalla Completa (Juegos D3D / Videos)
-    QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
-    if (SUCCEEDED(SHQueryUserNotificationState(&quns))) {
-        if (quns == QUNS_BUSY || quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE) {
-            st.isFullscreenApp = true;
-        }
-    }
-
-    // 2. Detección de Ventana Maximizada o Fullscreen sin bordes en el monitor objetivo
     HWND fg = GetForegroundWindow();
-    if (fg && fg != ownWindow && !IsDesktopOrShellWindow(fg) && IsWindowVisible(fg)) {
+    if (!fg || fg == ownWindow || !IsWindowVisible(fg) ||
+        IsDesktopOrShellWindow(fg) || IsToolOrNoActivateWindow(fg) ||
+        IsSecureDesktopOrLockApp(fg)) {
+        st.isFullscreenApp = false;
+        st.isForegroundMaximized = false;
+    } else {
+        // 1. Detección de Pantalla Completa (Juegos D3D / Videos)
+        QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
+        if (SUCCEEDED(SHQueryUserNotificationState(&quns))) {
+            if (quns == QUNS_BUSY || quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE) {
+                st.isFullscreenApp = true;
+            }
+        }
+
+        // 2. Detección de Ventana Maximizada o Fullscreen sin bordes en el monitor objetivo
         HMONITOR fgMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
         if (!targetMonitor || fgMon == targetMonitor) {
             if (IsZoomed(fg)) {
@@ -88,12 +133,13 @@ SystemStatus SystemMonitor::QueryStatus(HWND ownWindow, HMONITOR targetMonitor) 
 
     // 3. Estado de Batería (Se oculta automáticamente en PC de escritorio sin batería)
     SYSTEM_POWER_STATUS sps{};
-    if (GetSystemPowerStatus(&sps)) {
-        if ((sps.BatteryFlag & 128) == 0 && sps.BatteryLifePercent <= 100) {
-            st.hasBattery = true;
-            st.batteryPercent = static_cast<int>(sps.BatteryLifePercent);
-            st.isCharging = (sps.ACLineStatus == 1);
-        }
+    if (GetSystemPowerStatus(&sps) && (sps.BatteryFlag & 128) == 0 &&
+        sps.BatteryLifePercent != 255 && sps.BatteryLifePercent <= 100) {
+        st.hasBattery = true;
+        st.batteryPercent = static_cast<int>(sps.BatteryLifePercent);
+        st.isCharging = (sps.ACLineStatus == 1);
+    } else {
+        st.hasBattery = false;
     }
 
     // 4. Estado de Red (Wi-Fi / Ethernet activo)

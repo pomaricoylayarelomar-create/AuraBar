@@ -77,6 +77,7 @@ private:
     void DrawBatteryIcon(float x, float cy, int percent, bool charging, const D2D1_COLOR_F& color, float alpha);
     void DrawPowerHudCompact(const RenderState& st, const D2D1_RECT_F& rect, float alpha);
     void DrawPowerWingBadge(const RenderState& st, const D2D1_RECT_F& rect, float alpha);
+    void DrawCompactClock(const RenderState& st, const D2D1_RECT_F& rect, float alpha);
 
     HWND m_hwnd = nullptr;
     UINT m_pixelW = 0;
@@ -99,8 +100,12 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fontSub;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fontSmall;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fontIcon;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fontClockTime;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fontClockDate;
+    Microsoft::WRL::ComPtr<IDWriteTypography> m_tabularTypography;
 
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_brush;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_clockAccentBrush;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> m_albumBitmap;
     uint64_t m_loadedThumbVer = 0;
     D2D1_COLOR_F m_accentColor = D2D1::ColorF(0.35f, 0.72f, 1.0f, 1.0f);
