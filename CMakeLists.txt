@@ -9,6 +9,7 @@ add_executable(AuraBar WIN32
     src/Config.cpp
     src/SystemMonitor.cpp
     src/AudioEngine.cpp
+    src/DeviceMonitor.cpp
     src/MediaManager.cpp
     src/Renderer.cpp
     src/SettingsWindow.cpp
@@ -37,6 +38,7 @@ endif()
 target_link_libraries(AuraBar PRIVATE
     d3d11
     dxgi
+    dxguid
     d2d1
     dwrite
     dcomp

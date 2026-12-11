@@ -137,9 +137,13 @@ SystemStatus SystemMonitor::QueryStatus(HWND ownWindow, HMONITOR targetMonitor) 
         sps.BatteryLifePercent != 255 && sps.BatteryLifePercent <= 100) {
         st.hasBattery = true;
         st.batteryPercent = static_cast<int>(sps.BatteryLifePercent);
+        st.batteryLifeTimeSec = (sps.BatteryLifeTime != 0xFFFFFFFF && sps.BatteryLifeTime > 0)
+            ? static_cast<int>(sps.BatteryLifeTime)
+            : -1;
         st.isCharging = (sps.ACLineStatus == 1);
     } else {
         st.hasBattery = false;
+        st.batteryLifeTimeSec = -1;
     }
 
     // 4. Estado de Red (Wi-Fi / Ethernet activo)

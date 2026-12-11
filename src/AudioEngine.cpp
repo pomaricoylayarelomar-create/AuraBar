@@ -194,8 +194,9 @@ void AudioEngine::ComputeFFT(const std::array<float, 128>& input) {
         }
     }
 
-    // Agrupar 64 bins en 7 bandas musicales con suavizado exponencial
+    // Agrupar 64 bins en 7 bandas musicales con ataque rápido y caída diferenciada por frecuencia
     static constexpr int ranges[BAR_COUNT + 1] = { 1, 2, 4, 7, 12, 20, 34, 56 };
+    static constexpr float decay[BAR_COUNT] = { 0.86f, 0.84f, 0.82f, 0.79f, 0.76f, 0.72f, 0.68f };
     std::lock_guard<std::mutex> lk(m_barsMutex);
     for (int b = 0; b < BAR_COUNT; ++b) {
         float sum = 0.0f;
@@ -204,6 +205,8 @@ void AudioEngine::ComputeFFT(const std::array<float, 128>& input) {
             sum += std::abs(buf[k]);
         }
         float mag = std::clamp((sum / std::max(1, count)) * 0.24f, 0.0f, 1.0f);
-        m_bars[b] = (mag > m_bars[b]) ? (m_bars[b] * 0.45f + mag * 0.55f) : (m_bars[b] * 0.80f + mag * 0.20f);
+        m_bars[b] = (mag > m_bars[b])
+            ? (m_bars[b] * 0.40f + mag * 0.60f)
+            : (m_bars[b] * decay[b] + mag * (1.0f - decay[b]));
     }
 }

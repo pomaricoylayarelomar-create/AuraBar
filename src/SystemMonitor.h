@@ -14,6 +14,7 @@ struct SystemStatus {
     bool isForegroundMaximized = false;
     bool hasBattery = false;
     int batteryPercent = 100;
+    int batteryLifeTimeSec = -1;
     bool isCharging = false;
     bool isConnected = false;
     bool isWifi = false;

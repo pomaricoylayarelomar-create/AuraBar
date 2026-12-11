@@ -6,6 +6,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     // Evitar múltiples instancias simultáneas
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Global\\AuraBarSingleInstanceMutex");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        UINT wakeMsg = RegisterWindowMessageW(L"AuraBarShowInstanceMsg");
+        HWND existing = FindWindowW(L"AuraBarOverlayClass", L"AuraBar");
+        if (existing && wakeMsg) {
+            PostMessageW(existing, wakeMsg, 0, 0);
+        }
         if (mutex) CloseHandle(mutex);
         return 0;
     }

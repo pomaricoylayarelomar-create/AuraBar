@@ -1,6 +1,7 @@
 #include "App.h"
 #include "resource.h"
 #include <dwmapi.h>
+#include <dbt.h>
 #include <algorithm>
 #include <cmath>
 
@@ -35,6 +36,7 @@ static bool PointInRect(float x, float y, const D2D1_RECT_F& r) {
 bool AuraBarApp::Initialize(HINSTANCE hInst) {
     m_hInst = hInst;
     m_cfg = AppConfig::Load();
+    m_wakeMsg = RegisterWindowMessageW(L"AuraBarShowInstanceMsg");
 
     HICON appIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON));
     WNDCLASSEXW wc{ sizeof(wc) };
@@ -64,15 +66,24 @@ bool AuraBarApp::Initialize(HINSTANCE hInst) {
     SYSTEM_POWER_STATUS sps{};
     if (GetSystemPowerStatus(&sps) && (sps.BatteryFlag & 128) == 0 &&
         sps.BatteryLifePercent != 255 && sps.BatteryLifePercent <= 100) {
+        int pct = static_cast<int>(sps.BatteryLifePercent);
+        bool charging = (sps.ACLineStatus == 1);
         m_lastAcLineStatus = sps.ACLineStatus;
+        m_hasInitializedPowerState = true;
+        m_prevCharging = charging;
+        m_notifiedOptimal80 = (charging && pct >= 80 && pct < 100);
+        m_notifiedFull100 = (charging && pct >= 100);
         m_sysStatus.hasBattery = true;
-        m_sysStatus.batteryPercent = static_cast<int>(sps.BatteryLifePercent);
-        m_sysStatus.isCharging = (sps.ACLineStatus == 1);
+        m_sysStatus.batteryPercent = pct;
+        m_sysStatus.isCharging = charging;
     }
     m_powerAcDcNotify = RegisterPowerSettingNotification(
         m_hwnd, &GUID_ACDC_POWER_SOURCE, DEVICE_NOTIFY_WINDOW_HANDLE);
     m_powerBatteryNotify = RegisterPowerSettingNotification(
         m_hwnd, &GUID_BATTERY_PERCENTAGE_REMAINING, DEVICE_NOTIFY_WINDOW_HANDLE);
+
+    m_prevCapsLock = (GetKeyState(VK_CAPITAL) & 1) != 0;
+    m_deviceMonitor.Initialize(m_hwnd);
 
     m_wtsDll = GetModuleHandleW(L"wtsapi32.dll");
     if (!m_wtsDll) {
@@ -183,6 +194,12 @@ void AuraBarApp::UpdateClickThrough(POINT cursorScreen) {
     bool overPill = visible && !externalDrag && PointInRect(dipX, dipY, m_renderer.GetHitTargets().pillBounds);
 
     m_isHoveringPill = overPill && !ctrlHeld;
+    if (!leftBtnDown) m_isMouseDown = false;
+    if (!m_isHoveringPill && m_cursorInside) {
+        m_cursorInside = false;
+        m_trackingMouseLeave = false;
+        m_isMouseDown = false;
+    }
 
     // Click-Through dinámico: fuera de la píldora, con Ctrl o arrastrando ventanas, los clics pasan directo
     bool wantTransparent = !overPill || ctrlHeld;
@@ -248,19 +265,60 @@ void AuraBarApp::UpdateLogic(float dt) {
     }
 
     MediaSnapshot media = m_media.GetSnapshot();
+    if (media.thumbnailVersion != m_lastThumbVerSeen) {
+        m_lastThumbVerSeen = media.thumbnailVersion;
+        m_animating = true;
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
     bool volHudActive = (now < m_volumeHudUntil);
     bool powerHudActive = (m_powerHudMode != PowerHudMode::None && now < m_powerHudUntil);
     if (!powerHudActive && m_powerHudMode != PowerHudMode::None) {
         m_powerHudMode = PowerHudMode::None;
     }
+    bool eventHudActive = (m_eventHud.active && now < m_eventHudUntil);
+    if (!eventHudActive && m_eventHud.active && m_spEventHud.value <= 0.01f) {
+        m_eventHud.active = false;
+        m_eventHud.kind = EventHudKind::None;
+    }
+
+    // Detectar cambio de canción y transición Play/Pause para micro-animaciones
+    if (media.isPlaying) {
+        if (!m_prevMediaPlaying) {
+            m_playWaveActive = true;
+            m_playWaveProgress = 0.0f;
+            m_animating = true;
+        }
+        if ((!m_prevMediaTitle.empty() || !m_prevMediaArtist.empty()) &&
+            (media.title != m_prevMediaTitle || media.artist != m_prevMediaArtist)) {
+            m_transitionTitle = m_prevMediaTitle;
+            m_transitionArtist = m_prevMediaArtist;
+            m_trackTransition = 0.0f;
+            m_spWidth.velocity = std::clamp(m_spWidth.velocity + 140.0f, -220.0f, 220.0f);
+            m_animating = true;
+        }
+        m_prevMediaTitle = media.title;
+        m_prevMediaArtist = media.artist;
+    }
+    m_prevMediaPlaying = media.isPlaying;
+
+    if (m_trackTransition < 1.0f) {
+        m_trackTransition = std::min(1.0f, m_trackTransition + dt / 0.35f);
+    }
+    if (m_playWaveActive) {
+        m_playWaveProgress += dt / 0.55f;
+        if (m_playWaveProgress >= 1.0f) {
+            m_playWaveProgress = 0.0f;
+            m_playWaveActive = false;
+        }
+    }
 
     // Determinar visibilidad y expansión
     bool hideForFullscreen = m_sysStatus.isFullscreenApp;
     bool hideForMax = m_cfg.autoHideMaximized && m_sysStatus.isForegroundMaximized &&
-                      !m_edgeTriggered && !m_isHoveringPill && !volHudActive && !powerHudActive;
+                      !m_edgeTriggered && !m_isHoveringPill && !volHudActive && !powerHudActive && !eventHudActive;
     // Ocultar también cuando la reproducción está pausada (!media.isPlaying)
     bool hideForIdle = m_cfg.hideWhenIdle && !media.isPlaying && !m_pomodoro.IsActiveOrStarted() &&
-                       !m_edgeTriggered && !m_isHoveringPill && !volHudActive && !powerHudActive;
+                       !m_edgeTriggered && !m_isHoveringPill && !volHudActive && !powerHudActive && !eventHudActive;
     bool shouldHide = m_manualHidden || hideForFullscreen || hideForMax || hideForIdle;
     bool shouldExpand = !shouldHide && (m_isHoveringPill || m_edgeTriggered);
 
@@ -276,9 +334,24 @@ void AuraBarApp::UpdateLogic(float dt) {
         m_spTop.target = 0.0f;
     } else if (shouldExpand) {
         m_spOpacity.target = 1.0f;
-        m_spWidth.target = 396.0f;
+        m_spWidth.target = media.isPlaying ? 396.0f : 420.0f;
         m_spHeight.target = 132.0f;
         m_spExpand.target = 1.0f;
+        m_spTop.target = (m_cfg.style == BarStyle::MacBookNotch) ? 0.0f : 10.0f;
+    } else if (eventHudActive) {
+        m_spOpacity.target = 1.0f;
+        if (media.isPlaying) {
+            m_spWidth.target = 348.0f;
+            m_spHeight.target = 40.0f;
+        } else if (m_eventHud.kind == EventHudKind::CapsLockOn || m_eventHud.kind == EventHudKind::CapsLockOff ||
+                   m_eventHud.kind == EventHudKind::MicMuted || m_eventHud.kind == EventHudKind::MicActive) {
+            m_spWidth.target = 232.0f;
+            m_spHeight.target = 36.0f;
+        } else {
+            m_spWidth.target = 288.0f;
+            m_spHeight.target = 42.0f;
+        }
+        m_spExpand.target = 0.0f;
         m_spTop.target = (m_cfg.style == BarStyle::MacBookNotch) ? 0.0f : 10.0f;
     } else if (powerHudActive) {
         m_spOpacity.target = 1.0f;
@@ -306,6 +379,7 @@ void AuraBarApp::UpdateLogic(float dt) {
     }
     m_spVolHud.target = volHudActive ? 1.0f : 0.0f;
     m_spPowerHud.target = powerHudActive ? 1.0f : 0.0f;
+    m_spEventHud.target = eventHudActive ? 1.0f : 0.0f;
 
     bool moving = false;
     moving |= m_spWidth.Update(dt);
@@ -315,7 +389,8 @@ void AuraBarApp::UpdateLogic(float dt) {
     moving |= m_spExpand.Update(dt);
     moving |= m_spVolHud.Update(dt);
     moving |= m_spPowerHud.Update(dt);
-    m_animating = moving;
+    moving |= m_spEventHud.Update(dt);
+    m_animating = moving || (m_trackTransition < 1.0f) || m_playWaveActive;
 
     if (m_spPowerHud.value <= 0.01f && !powerHudActive) {
         m_displayPowerMode = PowerHudMode::None;
@@ -339,6 +414,7 @@ void AuraBarApp::UpdateLogic(float dt) {
     // Construir estado y renderizar
     RenderState rs;
     rs.style = m_cfg.style;
+    rs.dt = dt;
     rs.width = m_spWidth.value;
     rs.height = m_spHeight.value;
     rs.topOffset = m_spTop.value;
@@ -354,6 +430,21 @@ void AuraBarApp::UpdateLogic(float dt) {
     rs.powerPulseTime = (m_displayPowerMode != PowerHudMode::None)
         ? std::chrono::duration<float>(now - m_powerHudStart).count()
         : 0.0f;
+    rs.eventHud = m_eventHud;
+    if (m_eventHud.active) {
+        rs.eventHud.elapsedSec = std::chrono::duration<float>(now - m_eventHudStart).count();
+    }
+    rs.eventHudAlpha = m_spEventHud.value;
+    rs.prevTitle = m_transitionTitle;
+    rs.prevArtist = m_transitionArtist;
+    rs.trackTransition = m_trackTransition;
+    rs.playWaveActive = m_playWaveActive;
+    rs.playWaveProgress = m_playWaveProgress;
+    rs.cursorInside = m_cursorInside;
+    rs.cursorDipX = m_cursorDipX;
+    rs.cursorDipY = m_cursorDipY;
+    rs.cursorDip = m_cursorInside ? D2D1::Point2F(m_cursorDipX, m_cursorDipY) : D2D1::Point2F(-1000.0f, -1000.0f);
+    rs.isMouseDown = m_isMouseDown && m_cursorInside;
     rs.media = std::move(media);
     rs.sys = m_sysStatus;
     rs.bars = m_audio.GetBars();
@@ -365,10 +456,32 @@ void AuraBarApp::UpdateLogic(float dt) {
 bool AuraBarApp::NeedsHighFps() const {
     auto now = std::chrono::steady_clock::now();
     if (m_animating) return true;
+    if (m_renderer.IsAnimating()) return true;
     if (now < m_volumeHudUntil) return true;
     if (now < m_powerHudUntil) return true;
+    if (m_eventHud.active && now < m_eventHudUntil) return true;
+    if (m_trackTransition < 1.0f || m_playWaveActive) return true;
     if (m_spOpacity.value > 0.05f && m_media.GetSnapshot().isPlaying) return true;
     return false;
+}
+
+void AuraBarApp::TriggerEventHud(EventHudKind kind, const std::wstring& title, const std::wstring& subtitle,
+                                 const D2D1_COLOR_F& accent, const D2D1_COLOR_F& secondary,
+                                 int batteryPct, float durationSec) {
+    auto now = std::chrono::steady_clock::now();
+    m_powerHudMode = PowerHudMode::None;
+    m_eventHud.active = true;
+    m_eventHud.kind = kind;
+    m_eventHud.title = title;
+    m_eventHud.subtitle = subtitle;
+    m_eventHud.accentColor = accent;
+    m_eventHud.secondaryColor = secondary;
+    m_eventHud.batteryPercent = batteryPct;
+    m_eventHud.durationSec = durationSec;
+    m_eventHud.elapsedSec = 0.0f;
+    m_eventHudStart = now;
+    m_eventHudUntil = now + std::chrono::milliseconds(static_cast<int>(durationSec * 1000.0f));
+    m_animating = true;
 }
 
 void AuraBarApp::HandlePowerBroadcast(WPARAM wParam, LPARAM lParam) {
@@ -391,41 +504,96 @@ void AuraBarApp::HandlePowerBroadcast(WPARAM wParam, LPARAM lParam) {
         return;
     }
 
+    int pct = static_cast<int>(sps.BatteryLifePercent);
+    bool nowCharging = (sps.ACLineStatus == 1);
     m_sysStatus.hasBattery = true;
-    m_sysStatus.batteryPercent = static_cast<int>(sps.BatteryLifePercent);
-    m_sysStatus.isCharging = (sps.ACLineStatus == 1);
+    m_sysStatus.batteryPercent = pct;
+    m_sysStatus.isCharging = nowCharging;
 
-    auto now = std::chrono::steady_clock::now();
-    if (m_lastAcLineStatus == 0 && sps.ACLineStatus == 1) {
+    if (!m_hasInitializedPowerState) {
+        m_hasInitializedPowerState = true;
+        m_prevCharging = nowCharging;
+        m_lastAcLineStatus = sps.ACLineStatus;
+        m_notifiedOptimal80 = (nowCharging && pct >= 80 && pct < 100);
+        m_notifiedFull100 = (nowCharging && pct >= 100);
+        return;
+    }
+
+    D2D1_COLOR_F emerald = D2D1::ColorF(0.204f, 0.827f, 0.600f, 1.0f); // #34D399
+    D2D1_COLOR_F cyan    = D2D1::ColorF(0.220f, 0.741f, 0.973f, 1.0f); // #38BDF8
+    D2D1_COLOR_F amber   = D2D1::ColorF(0.984f, 0.749f, 0.141f, 1.0f); // #FBBF24
+    D2D1_COLOR_F lowOrg  = D2D1::ColorF(0.961f, 0.620f, 0.043f, 1.0f); // #F59E0B
+
+    if (!m_prevCharging && nowCharging) {
         m_lowBatteryAlerted = false;
-        m_powerHudMode = PowerHudMode::Charging;
-        m_displayPowerMode = PowerHudMode::Charging;
-        m_powerHudStart = now;
-        m_powerHudUntil = now + std::chrono::milliseconds(2000);
-        m_animating = true;
-    } else if (sps.ACLineStatus == 1) {
+        TriggerEventHud(EventHudKind::PowerCharging,
+                        L"Cargando \u2022 " + std::to_wstring(pct) + L" %",
+                        L"", emerald, emerald, pct, 2.0f);
+    } else if (m_prevCharging && !nowCharging) {
+        m_notifiedOptimal80 = false;
+        m_notifiedFull100 = false;
+        TriggerEventHud(EventHudKind::PowerUnplugged,
+                        L"En bater\u00EDa \u2022 " + std::to_wstring(pct) + L" %",
+                        L"", amber, D2D1::ColorF(0.796f, 0.835f, 0.882f, 1.0f), pct, 2.2f);
+    } else if (nowCharging) {
         m_lowBatteryAlerted = false;
-        if (m_powerHudMode == PowerHudMode::LowBattery) {
-            m_powerHudMode = PowerHudMode::None;
-            m_powerHudUntil = now;
-            m_animating = true;
+        if (pct >= 100 && !m_notifiedFull100) {
+            m_notifiedFull100 = true;
+            m_notifiedOptimal80 = true;
+            TriggerEventHud(EventHudKind::PowerFull100,
+                            L"Carga completa \u2022 100 %",
+                            L"", cyan, emerald, 100, 2.6f);
+        } else if (pct >= 80 && pct < 100 && !m_notifiedOptimal80) {
+            m_notifiedOptimal80 = true;
+            TriggerEventHud(EventHudKind::PowerOptimal80,
+                            L"Carga \u00F3ptima \u2022 80 %",
+                            L"", cyan, emerald, pct, 2.6f);
         }
-    } else if (sps.ACLineStatus == 0) {
-        if (sps.BatteryLifePercent <= 20) {
+    } else {
+        if (pct <= 20) {
             if (!m_lowBatteryAlerted) {
                 m_lowBatteryAlerted = true;
-                m_powerHudMode = PowerHudMode::LowBattery;
-                m_displayPowerMode = PowerHudMode::LowBattery;
-                m_powerHudStart = now;
-                m_powerHudUntil = now + std::chrono::milliseconds(2500);
-                m_animating = true;
+                TriggerEventHud(EventHudKind::PowerLowBattery,
+                                L"Bater\u00EDa baja \u2022 " + std::to_wstring(pct) + L" %",
+                                L"", lowOrg, lowOrg, pct, 2.5f);
             }
         } else {
             m_lowBatteryAlerted = false;
         }
     }
 
+    m_prevCharging = nowCharging;
     m_lastAcLineStatus = sps.ACLineStatus;
+}
+
+void AuraBarApp::HandleDeviceChange(WPARAM wParam, LPARAM lParam) {
+    if ((wParam != DBT_DEVICEARRIVAL && wParam != DBT_DEVICEREMOVECOMPLETE) || lParam == 0) {
+        return;
+    }
+    const auto* hdr = reinterpret_cast<const DEV_BROADCAST_HDR*>(lParam);
+    if (hdr->dbch_devicetype != DBT_DEVTYP_VOLUME) return;
+
+    const auto* vol = reinterpret_cast<const DEV_BROADCAST_VOLUME*>(lParam);
+    DWORD mask = vol->dbcv_unitmask;
+    wchar_t driveLetter = L'?';
+    for (int i = 0; i < 26; ++i) {
+        if (mask & (1u << i)) {
+            driveLetter = static_cast<wchar_t>(L'A' + i);
+            break;
+        }
+    }
+    if (driveLetter == L'?') return;
+
+    std::wstring unit = std::wstring(L"Unidad ") + driveLetter + L":";
+    if (wParam == DBT_DEVICEARRIVAL) {
+        TriggerEventHud(EventHudKind::UsbConnected, L"USB conectado", unit,
+                        D2D1::ColorF(0.220f, 0.741f, 0.973f, 1.0f),
+                        D2D1::ColorF(0.220f, 0.741f, 0.973f, 1.0f), -1, 2.2f);
+    } else {
+        TriggerEventHud(EventHudKind::UsbRemoved, L"USB expulsado", unit,
+                        D2D1::ColorF(0.984f, 0.749f, 0.141f, 1.0f),
+                        D2D1::ColorF(0.984f, 0.749f, 0.141f, 1.0f), -1, 2.2f);
+    }
 }
 
 void AuraBarApp::HandleWakeOrUnlock() {
@@ -510,6 +678,7 @@ void AuraBarApp::Shutdown() {
     }
     UnregisterHotKey(m_hwnd, HOTKEY_ID);
     Shell_NotifyIconW(NIM_DELETE, &m_nid);
+    m_deviceMonitor.Shutdown();
     m_audio.Stop();
     m_media.Stop();
 }
@@ -526,18 +695,112 @@ LRESULT CALLBACK AuraBarApp::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
     switch (msg) {
     case WM_TIMER:
-        if (wParam == TIMER_IDLE_ID && !self->NeedsHighFps()) {
-            SYSTEMTIME st{};
-            GetLocalTime(&st);
-            if (st.wMinute != self->m_lastClockMinute) {
-                self->m_lastClockMinute = st.wMinute;
+        if (wParam == TIMER_IDLE_ID) {
+            bool capsOn = (GetKeyState(VK_CAPITAL) & 1) != 0;
+            if (capsOn != self->m_prevCapsLock) {
+                self->m_prevCapsLock = capsOn;
+                if (capsOn) {
+                    self->TriggerEventHud(EventHudKind::CapsLockOn, L"May\u00FAs ACTIVADO", L"",
+                                          D2D1::ColorF(0.220f, 0.741f, 0.973f, 1.0f),
+                                          D2D1::ColorF(0.220f, 0.741f, 0.973f, 1.0f), -1, 0.9f);
+                } else {
+                    self->TriggerEventHud(EventHudKind::CapsLockOff, L"May\u00FAs desactivado", L"",
+                                          D2D1::ColorF(0.580f, 0.639f, 0.722f, 1.0f),
+                                          D2D1::ColorF(0.580f, 0.639f, 0.722f, 1.0f), -1, 0.9f);
+                }
             }
-            auto now = std::chrono::steady_clock::now();
-            float dt = std::chrono::duration<float>(now - self->m_lastFrame).count();
-            self->m_lastFrame = now;
-            self->UpdateLogic(std::min(dt, 0.033f));
+            if (!self->NeedsHighFps()) {
+                SYSTEMTIME st{};
+                GetLocalTime(&st);
+                if (st.wMinute != self->m_lastClockMinute) {
+                    self->m_lastClockMinute = st.wMinute;
+                }
+                if (self->m_spExpand.value > 0.15f && st.wSecond != self->m_lastExpandedSecond) {
+                    self->m_lastExpandedSecond = st.wSecond;
+                }
+                auto now = std::chrono::steady_clock::now();
+                float dt = std::chrono::duration<float>(now - self->m_lastFrame).count();
+                self->m_lastFrame = now;
+                self->UpdateLogic(std::min(dt, 0.033f));
+            }
         }
         return 0;
+
+    case WM_MOUSEMOVE: {
+        self->m_cursorDipX = static_cast<short>(LOWORD(lParam)) * 96.0f / self->m_dpi;
+        self->m_cursorDipY = static_cast<short>(HIWORD(lParam)) * 96.0f / self->m_dpi;
+        self->m_cursorInside = true;
+        if (!self->m_trackingMouseLeave) {
+            TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+            if (TrackMouseEvent(&tme)) self->m_trackingMouseLeave = true;
+        }
+        if (!self->NeedsHighFps()) {
+            self->UpdateLogic(0.0f);
+        }
+        return 0;
+    }
+
+    case WM_MOUSELEAVE:
+        self->m_cursorInside = false;
+        self->m_trackingMouseLeave = false;
+        self->m_isMouseDown = false;
+        self->m_isHoveringPill = false;
+        self->m_edgeTriggered = false;
+        self->m_animating = true;
+        return 0;
+
+    case WM_DEVICECHANGE:
+        self->HandleDeviceChange(wParam, lParam);
+        return TRUE;
+
+    case DeviceMonitor::WM_APP_AUDIO_EVENT: {
+        auto events = self->m_deviceMonitor.DrainAudioEvents();
+        for (const auto& ev : events) {
+            std::wstring devName = ev.friendlyName.empty() ? L"Audio" : ev.friendlyName;
+            if (ev.kind == AudioDeviceKind::Bluetooth) {
+                if (ev.isConnected) {
+                    self->TriggerEventHud(EventHudKind::BluetoothConnected, devName, L"Conectado",
+                                          D2D1::ColorF(0.220f, 0.741f, 0.973f, 1.0f),
+                                          D2D1::ColorF(0.204f, 0.827f, 0.600f, 1.0f),
+                                          ev.batteryPercent, 2.5f);
+                } else {
+                    self->TriggerEventHud(EventHudKind::BluetoothDisconnected, devName, L"Desconectado",
+                                          D2D1::ColorF(0.984f, 0.749f, 0.141f, 1.0f),
+                                          D2D1::ColorF(0.580f, 0.639f, 0.722f, 1.0f),
+                                          -1, 2.5f);
+                }
+            } else {
+                if (ev.isConnected) {
+                    self->TriggerEventHud(EventHudKind::WiredAudioConnected, devName, L"Conectado",
+                                          D2D1::ColorF(0.204f, 0.827f, 0.600f, 1.0f),
+                                          D2D1::ColorF(0.204f, 0.827f, 0.600f, 1.0f),
+                                          -1, 2.5f);
+                } else {
+                    self->TriggerEventHud(EventHudKind::WiredAudioDisconnected, devName, L"Desconectado",
+                                          D2D1::ColorF(0.984f, 0.749f, 0.141f, 1.0f),
+                                          D2D1::ColorF(0.580f, 0.639f, 0.722f, 1.0f),
+                                          -1, 2.5f);
+                }
+            }
+        }
+        return 0;
+    }
+
+    case DeviceMonitor::WM_APP_MIC_EVENT: {
+        bool muted = false;
+        if (self->m_deviceMonitor.ConsumeMicMuteEvent(muted)) {
+            if (muted) {
+                self->TriggerEventHud(EventHudKind::MicMuted, L"Micr\u00F3fono silenciado", L"",
+                                      D2D1::ColorF(0.973f, 0.443f, 0.443f, 1.0f),
+                                      D2D1::ColorF(0.973f, 0.443f, 0.443f, 1.0f), -1, 1.1f);
+            } else {
+                self->TriggerEventHud(EventHudKind::MicActive, L"Micr\u00F3fono activo", L"",
+                                      D2D1::ColorF(0.204f, 0.827f, 0.600f, 1.0f),
+                                      D2D1::ColorF(0.204f, 0.827f, 0.600f, 1.0f), -1, 1.1f);
+            }
+        }
+        return 0;
+    }
 
     case WM_HOTKEY:
         if (wParam == HOTKEY_ID) {
@@ -566,10 +829,24 @@ LRESULT CALLBACK AuraBarApp::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         return HTCLIENT;
     }
 
+    case WM_LBUTTONDOWN:
+        self->m_cursorDipX = static_cast<short>(LOWORD(lParam)) * 96.0f / self->m_dpi;
+        self->m_cursorDipY = static_cast<short>(HIWORD(lParam)) * 96.0f / self->m_dpi;
+        self->m_cursorInside = true;
+        self->m_isMouseDown = true;
+        if (!self->NeedsHighFps()) {
+            self->UpdateLogic(0.0f);
+        }
+        return 0;
+
     case WM_LBUTTONUP: {
+        self->m_isMouseDown = false;
         float dipX = static_cast<short>(LOWORD(lParam)) * 96.0f / self->m_dpi;
         float dipY = static_cast<short>(HIWORD(lParam)) * 96.0f / self->m_dpi;
         self->HandleLeftClick(dipX, dipY);
+        if (!self->NeedsHighFps()) {
+            self->UpdateLogic(0.0f);
+        }
         return 0;
     }
 
@@ -644,6 +921,13 @@ LRESULT CALLBACK AuraBarApp::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
     case WM_DESTROY:
         PostQuitMessage(0);
+        return 0;
+    }
+    if (self->m_wakeMsg != 0 && msg == self->m_wakeMsg) {
+        self->m_manualHidden = false;
+        self->m_animating = true;
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        self->UpdateLogic(0.016f);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);

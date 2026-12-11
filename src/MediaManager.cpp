@@ -304,6 +304,8 @@ void MediaManager::WorkerLoop() {
                            reinterpret_cast<void**>(bufferFactory.GetAddressOf()));
 
     std::wstring lastTrackKey;
+    std::chrono::steady_clock::time_point lastTrackChangeTime{};
+    std::vector<uint8_t> lastThumbBytes;
     uint64_t thumbVer = 0;
 
     while (m_running) {
@@ -346,7 +348,13 @@ void MediaManager::WorkerLoop() {
             m_snapshot.isPlaying = false;
             m_snapshot.title.clear();
             m_snapshot.artist.clear();
+            if (!lastTrackKey.empty() || !m_snapshot.thumbnailBytes.empty()) {
+                ++thumbVer;
+                m_snapshot.thumbnailVersion = thumbVer;
+                m_snapshot.thumbnailBytes.clear();
+            }
             lastTrackKey.clear();
+            lastThumbBytes.clear();
         } else {
             bool playing = false;
             ComPtr<IGlobalSystemMediaTransportControlsSessionPlaybackInfo> playback;
@@ -400,12 +408,15 @@ void MediaManager::WorkerLoop() {
             std::wstring trackKey = title + L"|" + artist;
             std::vector<uint8_t> newThumb;
             bool thumbUpdated = false;
-
-            if (trackKey != lastTrackKey) {
+            auto now = std::chrono::steady_clock::now();
+            bool trackChanged = (trackKey != lastTrackKey);
+            if (trackChanged) {
                 lastTrackKey = trackKey;
-                thumbUpdated = true;
-                ++thumbVer;
+                lastTrackChangeTime = now;
+            }
+            bool withinGraceWindow = (now - lastTrackChangeTime) <= std::chrono::milliseconds(3000);
 
+            if (trackChanged || withinGraceWindow) {
                 ComPtr<IRandomAccessStreamReference> thumbRef;
                 if (props && bufferFactory && SUCCEEDED(props->get_Thumbnail(&thumbRef)) && thumbRef) {
                     ComPtr<IAsyncOperation<IRandomAccessStreamWithContentType*>> openOp;
@@ -462,6 +473,12 @@ void MediaManager::WorkerLoop() {
                             }
                         }
                     }
+                }
+
+                if (!newThumb.empty() && newThumb != lastThumbBytes) {
+                    lastThumbBytes = newThumb;
+                    thumbUpdated = true;
+                    ++thumbVer;
                 }
             }
 

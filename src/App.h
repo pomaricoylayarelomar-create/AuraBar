@@ -8,6 +8,7 @@
 #include "Pomodoro.h"
 #include "SystemMonitor.h"
 #include "AudioEngine.h"
+#include "DeviceMonitor.h"
 #include "MediaManager.h"
 #include "Renderer.h"
 #include "SettingsWindow.h"
@@ -29,6 +30,10 @@ private:
     void UpdateClickThrough(POINT cursorScreen);
     void HandleLeftClick(float dipX, float dipY);
     void HandlePowerBroadcast(WPARAM wParam, LPARAM lParam);
+    void HandleDeviceChange(WPARAM wParam, LPARAM lParam);
+    void TriggerEventHud(EventHudKind kind, const std::wstring& title, const std::wstring& subtitle,
+                         const D2D1_COLOR_F& accent, const D2D1_COLOR_F& secondary,
+                         int batteryPct, float durationSec);
     void HandleWakeOrUnlock();
     bool NeedsHighFps() const;
 
@@ -47,12 +52,15 @@ private:
     HMODULE m_wtsDll = nullptr;
     bool m_wtsLoadedByUs = false;
     bool m_wtsRegistered = false;
+    UINT m_wakeMsg = 0;
     WORD m_lastClockMinute = 0xFFFF;
+    WORD m_lastExpandedSecond = 0xFFFF;
     float m_dpi = 96.0f;
     MonitorInfo m_monitor{};
 
     AppConfig m_cfg;
     AudioEngine m_audio;
+    DeviceMonitor m_deviceMonitor;
     MediaManager m_media;
     Renderer m_renderer;
     SettingsWindow m_settings;
@@ -80,11 +88,37 @@ private:
     Spring m_spExpand{ 0.0f, 240.0f, 24.0f };
     Spring m_spVolHud{ 0.0f, 220.0f, 26.0f };
     Spring m_spPowerHud{ 0.0f, 220.0f, 24.0f };
+    Spring m_spEventHud{ 0.0f, 220.0f, 24.0f };
 
     BYTE m_lastAcLineStatus = 255;
+    bool m_hasInitializedPowerState = false;
+    bool m_prevCharging = false;
+    bool m_notifiedOptimal80 = false;
+    bool m_notifiedFull100 = false;
     bool m_lowBatteryAlerted = false;
+    bool m_prevCapsLock = false;
     PowerHudMode m_powerHudMode = PowerHudMode::None;
     PowerHudMode m_displayPowerMode = PowerHudMode::None;
+
+    EventHudState m_eventHud{};
+    std::chrono::steady_clock::time_point m_eventHudStart{};
+    std::chrono::steady_clock::time_point m_eventHudUntil{};
+
+    // Micro-animaciones visuales
+    std::wstring m_prevMediaTitle;
+    std::wstring m_prevMediaArtist;
+    std::wstring m_transitionTitle;
+    std::wstring m_transitionArtist;
+    uint64_t m_lastThumbVerSeen = 0;
+    float m_trackTransition = 1.0f;
+    bool m_prevMediaPlaying = false;
+    bool m_playWaveActive = false;
+    float m_playWaveProgress = 0.0f;
+    bool m_cursorInside = false;
+    bool m_trackingMouseLeave = false;
+    bool m_isMouseDown = false;
+    float m_cursorDipX = 0.0f;
+    float m_cursorDipY = 0.0f;
 
     float m_volumeLevel = 0.5f;
     float m_marqueeOffset = 0.0f;
